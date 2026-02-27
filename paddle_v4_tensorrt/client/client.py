@@ -97,6 +97,7 @@ class PaddleOCRClient:
         """Initialize database and HTTP connections."""
         # Initialize database pool
         self.db_pool = OCRDatabasePool(
+            database_url=self.config.database_url,
             supabase_url=self.config.supabase_url,
             database_password=self.config.database_password,
             max_connections=self.config.db_max_connections,
@@ -284,8 +285,16 @@ class PaddleOCRClient:
                     cursor_id=cursor_id,
                 )
 
-                if not docs:
+                if not docs and next_cursor_ra is None:
                     break
+
+                if not docs:
+                    # Two-step query: step 1 had rows but step 2 filtered
+                    # all of them (e.g. no DOT docs in this chunk). Advance
+                    # cursor and continue to next chunk.
+                    cursor_recorded_at = next_cursor_ra
+                    cursor_id = next_cursor_id
+                    continue
 
                 self.stats.documents_fetched += len(docs)
 

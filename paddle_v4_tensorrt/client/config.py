@@ -10,7 +10,8 @@ class ClientConfig:
     """Configuration for the OCR processing client."""
 
     # Database Configuration
-    supabase_url: str = ""
+    database_url: Optional[str] = None  # postgresql://user:pass@host:port/db (preferred)
+    supabase_url: str = ""  # Legacy: Supabase project URL
     supabase_key: str = ""
     database_password: Optional[str] = None
     db_host: str = "aws-0-us-east-2.pooler.supabase.com"
@@ -62,8 +63,13 @@ class ClientConfig:
     @classmethod
     def from_env(cls) -> "ClientConfig":
         """Create config from environment variables."""
+        # DATABASE_URL takes precedence; filter out non-postgres URLs (e.g. sqlite)
+        raw_url = os.getenv("DATABASE_URL", "")
+        database_url = raw_url if raw_url.startswith("postgresql") else None
+
         return cls(
             # Database
+            database_url=database_url,
             supabase_url=os.getenv("SUPABASE_URL", ""),
             supabase_key=os.getenv("SUPABASE_KEY", ""),
             database_password=os.getenv("DATABASE_PASSWORD"),

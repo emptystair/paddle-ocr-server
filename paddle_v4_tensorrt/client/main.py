@@ -247,10 +247,12 @@ def validate_config(config: ClientConfig) -> bool:
     """Validate configuration has required values."""
     errors = []
 
-    if not config.supabase_url:
-        errors.append("SUPABASE_URL environment variable not set")
-    if not config.database_password:
-        errors.append("DATABASE_PASSWORD environment variable not set")
+    if not config.database_url:
+        # Fall back to legacy Supabase config
+        if not config.supabase_url:
+            errors.append("DATABASE_URL or SUPABASE_URL environment variable not set")
+        if not config.database_password:
+            errors.append("DATABASE_URL or DATABASE_PASSWORD environment variable not set")
 
     if errors:
         for error in errors:

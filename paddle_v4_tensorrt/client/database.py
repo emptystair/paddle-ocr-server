@@ -81,10 +81,12 @@ class OCRDatabasePool:
 
     def __init__(
         self,
-        supabase_url: str,
-        database_password: str,
         max_connections: int = 6,
+        database_url: Optional[str] = None,
+        supabase_url: str = "",
+        database_password: str = "",
     ):
+        self.database_url = database_url
         self.supabase_url = supabase_url
         self.database_password = database_password
         self.max_connections = max_connections
@@ -97,28 +99,46 @@ class OCRDatabasePool:
 
     async def initialize(self):
         """Initialize the connection pool."""
-        # Extract project ID from Supabase URL
-        match = re.match(r'https://([^.]+)\.supabase\.co', self.supabase_url)
-        if not match:
-            raise ValueError(f"Invalid Supabase URL: {self.supabase_url}")
+        if self.database_url:
+            # Direct connection via DATABASE_URL
+            from urllib.parse import urlparse
+            parsed = urlparse(self.database_url)
+            logger.info(f"Connecting to {parsed.hostname}:{parsed.port or 5432}/{parsed.path.lstrip('/')}")
 
-        project_id = match.group(1)
-        logger.info(f"Connecting to Supabase project: {project_id}")
+            use_ssl = parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+            self._pool = await asyncpg.create_pool(
+                dsn=self.database_url,
+                min_size=2,
+                max_size=self.max_connections,
+                max_queries=1000,
+                max_inactive_connection_lifetime=300,
+                command_timeout=300.0,
+                ssl="require" if use_ssl else None,
+            )
+        else:
+            # Legacy: Supabase connection
+            match = re.match(r'https://([^.]+)\.supabase\.co', self.supabase_url)
+            if not match:
+                raise ValueError(f"No DATABASE_URL set and invalid Supabase URL: {self.supabase_url}")
 
-        self._pool = await asyncpg.create_pool(
-            host="aws-0-us-east-2.pooler.supabase.com",
-            port=5432,
-            user=f"postgres.{project_id}",
-            password=self.database_password,
-            database="postgres",
-            min_size=2,
-            max_size=self.max_connections,
-            max_queries=1000,
-            max_inactive_connection_lifetime=300,
-            command_timeout=300.0,
-            statement_cache_size=0,  # Required for pgbouncer
-            ssl="require",
-        )
+            project_id = match.group(1)
+            logger.info(f"Connecting to Supabase project: {project_id}")
+
+            self._pool = await asyncpg.create_pool(
+                host="aws-0-us-east-2.pooler.supabase.com",
+                port=5432,
+                user=f"postgres.{project_id}",
+                password=self.database_password,
+                database="postgres",
+                min_size=2,
+                max_size=self.max_connections,
+                max_queries=1000,
+                max_inactive_connection_lifetime=300,
+                command_timeout=300.0,
+                statement_cache_size=0,  # Required for pgbouncer
+                ssl="require",
+            )
+
         logger.info(f"Database pool initialized (max {self.max_connections} connections)")
 
     async def close(self):
@@ -196,12 +216,12 @@ class DocumentOperations:
 
         date_filter = ""
         if start_date:
-            date_filter += f" AND d.recorded_at >= ${param_idx}::timestamp"
+            date_filter += f" AND d.recorded_at >= ${param_idx}::timestamptz"
             params.append(start_date)
             param_idx += 1
 
         if end_date:
-            date_filter += f" AND d.recorded_at <= ${param_idx}::timestamp"
+            date_filter += f" AND d.recorded_at <= ${param_idx}::timestamptz"
             params.append(end_date)
             param_idx += 1
 
@@ -252,12 +272,12 @@ class DocumentOperations:
 
         date_filter = ""
         if start_date:
-            date_filter += f" AND d.recorded_at >= ${param_idx}::timestamp"
+            date_filter += f" AND d.recorded_at >= ${param_idx}::timestamptz"
             params.append(start_date)
             param_idx += 1
 
         if end_date:
-            date_filter += f" AND d.recorded_at <= ${param_idx}::timestamp"
+            date_filter += f" AND d.recorded_at <= ${param_idx}::timestamptz"
             params.append(end_date)
             param_idx += 1
 
@@ -398,6 +418,7 @@ class DocumentOperations:
 
         # Exact count when filters are applied
         excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
+
         f = QueryFilter()
 
         f.add("d.document_type != ALL(${idx}::text[])", excluded)
@@ -405,31 +426,48 @@ class DocumentOperations:
         if included_types:
             f.add("d.document_type = ANY(${idx}::text[])", included_types)
         if start_date:
-            f.add("d.recorded_at >= ${idx}::timestamp", start_date)
+            f.add("d.recorded_at >= ${idx}::timestamptz", start_date)
         if end_date:
-            f.add("d.recorded_at <= ${idx}::timestamp", end_date)
+            f.add("d.recorded_at <= ${idx}::timestamptz", end_date)
         if uploaded_after:
-            f.add("d.created_at >= ${idx}::timestamp", uploaded_after)
+            f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
-            f.add("d.created_at < (${idx}::timestamp + interval '1 day')", uploaded_before)
+            f.add("d.created_at < (${idx}::timestamptz + interval '1 day')", uploaded_before)
 
         if mode == "new":
-            join_clause = ""
             f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
+
+            query = f"""
+                SELECT COUNT(*) FROM documents d
+                WHERE d.pdf_url IS NOT NULL
+                {f.where_clause}
+            """
+            row = await self.pool.fetchrow(query, *f.params)
+            return row[0] if row else 0
         else:
-            join_clause = "INNER JOIN ocr_results o ON o.document_id = d.id"
+            # Reprocess mode: count from local ocr_results to avoid slow
+            # cross-server JOIN with foreign documents table.
+            local_f = QueryFilter()
             if reprocess_before:
-                f.add("o.updated_at < ${idx}::timestamp", reprocess_before)
+                local_f.add("o.updated_at < ${idx}::timestamp", reprocess_before)
 
-        query = f"""
-            SELECT COUNT(*) FROM documents d
-            {join_clause}
-            WHERE d.pdf_url IS NOT NULL
-            {f.where_clause}
-        """
+            # Use materialized type table if available
+            type_join = ""
+            if included_types:
+                row = await self.pool.fetchrow(
+                    "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE tablename = '_dot_ids')"
+                )
+                if row and row[0]:
+                    type_join = "JOIN _dot_ids t ON t.id = o.document_id"
 
-        row = await self.pool.fetchrow(query, *f.params)
-        return row[0] if row else 0
+            query = f"""
+                SELECT COUNT(*) FROM ocr_results o
+                {type_join}
+                WHERE 1=1
+                {local_f.where_clause}
+            """
+            row = await self.pool.fetchrow(query, *local_f.params)
+            return row[0] if row else 0
 
     async def fetch_documents_chunked(
         self,
@@ -467,6 +505,22 @@ class DocumentOperations:
             (documents, next_cursor_recorded_at, next_cursor_id)
             Cursors are None when no more documents available.
         """
+        # Reprocess mode uses two-step query to avoid slow FDW join
+        if mode == "reprocess":
+            return await self._fetch_reprocess_chunked(
+                chunk_size=chunk_size,
+                start_date=start_date,
+                end_date=end_date,
+                excluded_types=excluded_types,
+                included_types=included_types,
+                uploaded_after=uploaded_after,
+                uploaded_before=uploaded_before,
+                reprocess_before=reprocess_before,
+                cursor_recorded_at=cursor_recorded_at,
+                cursor_id=cursor_id,
+            )
+
+        # "new" mode: single query with NOT EXISTS
         excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
         f = QueryFilter()
 
@@ -475,40 +529,21 @@ class DocumentOperations:
         if included_types:
             f.add("d.document_type = ANY(${idx}::text[])", included_types)
         if start_date:
-            f.add("d.recorded_at >= ${idx}::timestamp", start_date)
+            f.add("d.recorded_at >= ${idx}::timestamptz", start_date)
         if end_date:
-            f.add("d.recorded_at <= ${idx}::timestamp", end_date)
+            f.add("d.recorded_at <= ${idx}::timestamptz", end_date)
         if uploaded_after:
-            f.add("d.created_at >= ${idx}::timestamp", uploaded_after)
+            f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
-            f.add("d.created_at < (${idx}::timestamp + interval '1 day')", uploaded_before)
-
-        # Sort order: DESC for "new" mode (newest unprocessed docs are
-        # most important for the database); ASC for "reprocess" (oldest
-        # existing OCR results benefit most from reprocessing)
-        if mode == "new":
-            sort_order = "DESC"
-            cursor_op = "<"
-        else:
-            sort_order = "ASC"
-            cursor_op = ">"
+            f.add("d.created_at < (${idx}::timestamptz + interval '1 day')", uploaded_before)
 
         if cursor_recorded_at is not None and cursor_id is not None:
             f.add_double(
-                f"(d.recorded_at, d.id) {cursor_op} (${{idx1}}::timestamptz, ${{idx2}}::uuid)",
+                "(d.recorded_at, d.id) < (${idx1}::timestamptz, ${idx2}::uuid)",
                 cursor_recorded_at, cursor_id
             )
 
-        # Build join based on mode
-        if mode == "new":
-            join_clause = ""
-            f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
-            extra_cols = ""
-        else:
-            join_clause = "INNER JOIN ocr_results o ON o.document_id = d.id"
-            extra_cols = ", o.id as ocr_result_id"
-            if reprocess_before:
-                f.add("o.updated_at < ${idx}::timestamp", reprocess_before)
+        f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
 
         limit_idx = f.next_idx
         all_params = f.params + [chunk_size]
@@ -522,24 +557,139 @@ class DocumentOperations:
                 d.recorded_at,
                 d.pdf_url,
                 d.legal_description
-                {extra_cols}
             FROM documents d
-            {join_clause}
             WHERE d.pdf_url IS NOT NULL
             {f.where_clause}
-            ORDER BY d.recorded_at {sort_order}, d.id {sort_order}
+            ORDER BY d.recorded_at DESC, d.id DESC
             LIMIT ${limit_idx}
         """
 
         rows = await self.pool.fetch(query, *all_params)
         documents = [dict(r) for r in rows]
 
-        # Determine next cursor
         if len(documents) < chunk_size:
             return documents, None, None
 
         last = documents[-1]
         return documents, last['recorded_at'], last['id']
+
+    async def _fetch_reprocess_chunked(
+        self,
+        chunk_size: int = 500,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        excluded_types: Optional[List[str]] = None,
+        included_types: Optional[List[str]] = None,
+        uploaded_after: Optional[str] = None,
+        uploaded_before: Optional[str] = None,
+        reprocess_before: Optional[str] = None,
+        cursor_recorded_at: Optional[Any] = None,
+        cursor_id: Optional[Any] = None,
+    ) -> Tuple[List[Dict], Optional[Any], Optional[Any]]:
+        """
+        Two-step fetch for reprocess mode.
+
+        Step 1: Query local ocr_results for candidate document_ids (fast).
+        Step 2: Fetch document details from foreign documents table
+                using WHERE id = ANY(...) to push PK filter to remote.
+
+        This avoids the slow cross-server JOIN between local ocr_results
+        and the foreign documents table (Supabase via postgres_fdw).
+
+        Cursors use (updated_at, document_id) from ocr_results for
+        keyset pagination on the local table.
+        """
+        excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
+
+        # Step 1: Get candidate document_ids from local ocr_results
+        # When included_types is set, JOIN with _dot_ids (or similar
+        # materialized type table) to pre-filter locally.
+        local_f = QueryFilter()
+        if reprocess_before:
+            local_f.add("o.updated_at < ${idx}::timestamp", reprocess_before)
+
+        if cursor_recorded_at is not None and cursor_id is not None:
+            local_f.add_double(
+                "(o.updated_at, o.document_id) > (${idx1}::timestamptz, ${idx2}::uuid)",
+                cursor_recorded_at, cursor_id
+            )
+
+        # Check for materialized type filter table (_dot_ids etc.)
+        type_join = ""
+        if included_types and not hasattr(self, '_type_table_checked'):
+            self._type_table_checked = True
+            row = await self.pool.fetchrow(
+                "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE tablename = '_dot_ids')"
+            )
+            self._has_type_table = row[0] if row else False
+            if self._has_type_table:
+                logger.info("Using materialized _dot_ids table for type filtering")
+
+        if included_types and getattr(self, '_has_type_table', False):
+            type_join = "JOIN _dot_ids t ON t.id = o.document_id"
+
+        limit_idx = local_f.next_idx
+        local_params = local_f.params + [chunk_size]
+
+        local_query = f"""
+            SELECT o.document_id, o.id as ocr_result_id, o.updated_at
+            FROM ocr_results o
+            {type_join}
+            WHERE 1=1
+            {local_f.where_clause}
+            ORDER BY o.updated_at ASC, o.document_id ASC
+            LIMIT ${limit_idx}
+        """
+        local_rows = await self.pool.fetch(local_query, *local_params)
+
+        if not local_rows:
+            return [], None, None
+
+        doc_ids = [r['document_id'] for r in local_rows]
+        ocr_map = {r['document_id']: r['ocr_result_id'] for r in local_rows}
+
+        # Step 2: Fetch document details from foreign table
+        doc_f = QueryFilter()
+        doc_f.add("d.id = ANY(${idx}::uuid[])", doc_ids)
+        doc_f.add("d.document_type != ALL(${idx}::text[])", excluded)
+
+        if included_types:
+            doc_f.add("d.document_type = ANY(${idx}::text[])", included_types)
+        if start_date:
+            doc_f.add("d.recorded_at >= ${idx}::timestamptz", start_date)
+        if end_date:
+            doc_f.add("d.recorded_at <= ${idx}::timestamptz", end_date)
+        if uploaded_after:
+            doc_f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
+        if uploaded_before:
+            doc_f.add("d.created_at < (${idx}::timestamptz + interval '1 day')", uploaded_before)
+
+        doc_query = f"""
+            SELECT
+                d.id,
+                d.source_document_id,
+                d.document_type,
+                d.book_page_number,
+                d.recorded_at,
+                d.pdf_url,
+                d.legal_description
+            FROM documents d
+            WHERE d.pdf_url IS NOT NULL
+            {doc_f.where_clause}
+        """
+        doc_rows = await self.pool.fetch(doc_query, *doc_f.params)
+        documents = [dict(r) for r in doc_rows]
+
+        # Attach ocr_result_id from local lookup
+        for doc in documents:
+            doc['ocr_result_id'] = ocr_map[doc['id']]
+
+        # Cursor from last local row for keyset pagination
+        last_local = local_rows[-1]
+        if len(local_rows) < chunk_size:
+            return documents, None, None
+
+        return documents, last_local['updated_at'], last_local['document_id']
 
 
 class QueryFilter:
