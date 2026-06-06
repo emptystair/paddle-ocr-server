@@ -99,6 +99,12 @@ Examples:
         default=None,
         help="Shorthand for --start-date YYYY-01-01 --end-date YYYY-12-31",
     )
+    parser.add_argument(
+        "--county",
+        type=str,
+        default=None,
+        help="Restrict documents to a county slug/code/name, e.g. wake, durham, orange",
+    )
 
     # Upload date filtering (created_at)
     parser.add_argument(
@@ -163,13 +169,13 @@ Examples:
         "--pdf-path",
         type=str,
         default=None,
-        help="Host path to PDF files (default: /mnt/models/wake-county-pdfs)",
+        help="Primary host PDF root (default: /mnt/models)",
     )
     parser.add_argument(
         "--container-path",
         type=str,
         default=None,
-        help="Container path mapping (default: /data)",
+        help="Primary container PDF root (default: /mnt/models)",
     )
 
     # Verbosity
@@ -204,6 +210,8 @@ def build_config(args: argparse.Namespace) -> ClientConfig:
         config.start_date = args.start_date
     if args.end_date:
         config.end_date = args.end_date
+    if args.county:
+        config.county = args.county
     if args.server:
         config.ocr_server_url = args.server
     if args.batch_size is not None:
@@ -290,10 +298,13 @@ async def main():
     logger.info(f"Batch size:     {config.batch_size}")
     logger.info(f"Max concurrent: {config.max_concurrent_batches}")
     logger.info(f"PDF path:       {config.host_pdf_path}")
+    logger.info(f"Fallback path:  {config.fallback_pdf_path}")
     if config.start_date:
         logger.info(f"Start date:     {config.start_date}")
     if config.end_date:
         logger.info(f"End date:       {config.end_date}")
+    if config.county:
+        logger.info(f"County:         {config.county}")
     if config.uploaded_after:
         logger.info(f"Uploaded after: {config.uploaded_after}")
     if config.uploaded_before:

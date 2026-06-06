@@ -14,10 +14,10 @@ class ClientConfig:
     supabase_url: str = ""  # Legacy: Supabase project URL
     supabase_key: str = ""
     database_password: Optional[str] = None
-    db_host: str = "aws-0-us-east-2.pooler.supabase.com"
+    db_host: str = "localhost"
     db_port: int = 5432
-    db_name: str = "postgres"
-    db_user: str = "postgres.jufpdohfvviyyxmpqebj"
+    db_name: str = "extraction"
+    db_user: str = "extraction"
     db_max_connections: int = 6
 
     # OCR Server Configuration
@@ -38,12 +38,15 @@ class ClientConfig:
     fallback_dpi: int = 300  # DPI for zero-text retry
 
     # Path Configuration
-    host_pdf_path: str = "/mnt/models/wake-county-pdfs"
-    container_pdf_path: str = "/data"
+    host_pdf_path: str = "/mnt/models"
+    container_pdf_path: str = "/mnt/models"
+    fallback_pdf_path: str = "/mnt/storage"
+    container_fallback_pdf_path: str = "/mnt/storage"
 
     # Filtering (optional)
     start_date: Optional[str] = None  # YYYY-MM-DD format
     end_date: Optional[str] = None
+    county: Optional[str] = None
     target_count: Optional[int] = None  # Stop after N documents
 
     # Document type filtering
@@ -90,12 +93,15 @@ class ClientConfig:
             stats_print_interval=float(os.getenv("STATS_PRINT_INTERVAL", "30.0")),
 
             # Paths
-            host_pdf_path=os.getenv("HOST_PDF_PATH", "/mnt/models/wake-county-pdfs"),
-            container_pdf_path=os.getenv("CONTAINER_PDF_PATH", "/data"),
+            host_pdf_path=os.getenv("HOST_PDF_PATH", "/mnt/models"),
+            container_pdf_path=os.getenv("CONTAINER_PDF_PATH", "/mnt/models"),
+            fallback_pdf_path=os.getenv("FALLBACK_PDF_PATH", "/mnt/storage"),
+            container_fallback_pdf_path=os.getenv("CONTAINER_FALLBACK_PDF_PATH", "/mnt/storage"),
 
             # Filtering
             start_date=os.getenv("START_DATE"),
             end_date=os.getenv("END_DATE"),
+            county=os.getenv("COUNTY"),
             target_count=int(os.getenv("TARGET_COUNT")) if os.getenv("TARGET_COUNT") else None,
             included_doc_types=os.getenv("INCLUDED_DOC_TYPES", "").split(",") if os.getenv("INCLUDED_DOC_TYPES") else None,
             uploaded_after=os.getenv("UPLOADED_AFTER"),

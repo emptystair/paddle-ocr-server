@@ -195,6 +195,7 @@ class PaddleOCRClient:
                     mode=self.config.mode,
                     start_date=self.config.start_date,
                     end_date=self.config.end_date,
+                    county=self.config.county,
                     excluded_types=self.config.excluded_doc_types,
                     included_types=self.config.included_doc_types,
                     uploaded_after=self.config.uploaded_after,
@@ -203,6 +204,7 @@ class PaddleOCRClient:
                 )
                 approx = "~" if self.config.mode == "new" and not any([
                     self.config.start_date, self.config.end_date,
+                    self.config.county,
                     self.config.included_doc_types,
                     self.config.uploaded_after, self.config.uploaded_before,
                 ]) else ""
@@ -276,6 +278,7 @@ class PaddleOCRClient:
                     chunk_size=fetch_size,
                     start_date=self.config.start_date,
                     end_date=self.config.end_date,
+                    county=self.config.county,
                     excluded_types=self.config.excluded_doc_types,
                     included_types=self.config.included_doc_types,
                     uploaded_after=self.config.uploaded_after,
@@ -305,13 +308,21 @@ class PaddleOCRClient:
                     if target and produced >= target:
                         break
 
-                    full_path = build_full_path(doc, self.config.host_pdf_path)
+                    full_path = build_full_path(
+                        doc, self.config.host_pdf_path,
+                        fallback_base_path=self.config.fallback_pdf_path,
+                    )
                     if full_path:
                         doc["_host_path"] = full_path
+                        # Map to container path using whichever base matched
+                        if full_path.startswith(self.config.fallback_pdf_path):
+                            host_prefix = self.config.fallback_pdf_path
+                            container_prefix = self.config.container_fallback_pdf_path
+                        else:
+                            host_prefix = self.config.host_pdf_path
+                            container_prefix = self.config.container_pdf_path
                         doc["_container_path"] = to_container_path(
-                            full_path,
-                            self.config.host_pdf_path,
-                            self.config.container_pdf_path,
+                            full_path, host_prefix, container_prefix,
                         )
                         # Blocks if buffer is full (backpressure)
                         await self._doc_buffer.put(doc)

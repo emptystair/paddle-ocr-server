@@ -116,28 +116,7 @@ class OCRDatabasePool:
                 ssl="require" if use_ssl else None,
             )
         else:
-            # Legacy: Supabase connection
-            match = re.match(r'https://([^.]+)\.supabase\.co', self.supabase_url)
-            if not match:
-                raise ValueError(f"No DATABASE_URL set and invalid Supabase URL: {self.supabase_url}")
-
-            project_id = match.group(1)
-            logger.info(f"Connecting to Supabase project: {project_id}")
-
-            self._pool = await asyncpg.create_pool(
-                host="aws-0-us-east-2.pooler.supabase.com",
-                port=5432,
-                user=f"postgres.{project_id}",
-                password=self.database_password,
-                database="postgres",
-                min_size=2,
-                max_size=self.max_connections,
-                max_queries=1000,
-                max_inactive_connection_lifetime=300,
-                command_timeout=300.0,
-                statement_cache_size=0,  # Required for pgbouncer
-                ssl="require",
-            )
+            raise ValueError("DATABASE_URL must be set in environment")
 
         logger.info(f"Database pool initialized (max {self.max_connections} connections)")
 
@@ -198,6 +177,7 @@ class DocumentOperations:
         limit: int = 100,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        county: Optional[str] = None,
         excluded_types: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
@@ -221,8 +201,20 @@ class DocumentOperations:
             param_idx += 1
 
         if end_date:
-            date_filter += f" AND d.recorded_at <= ${param_idx}::timestamptz"
+            date_filter += f" AND d.recorded_at < (${param_idx}::timestamptz + interval '1 day')"
             params.append(end_date)
+            param_idx += 1
+
+        if county:
+            date_filter += (
+                f" AND d.county_id = ("
+                f"SELECT id FROM counties "
+                f"WHERE lower(slug) = lower(${param_idx}::text) "
+                f"OR lower(code) = lower(${param_idx}::text) "
+                f"OR lower(name) = lower(${param_idx}::text) "
+                f"LIMIT 1)"
+            )
+            params.append(county)
             param_idx += 1
 
         params.append(limit)
@@ -235,12 +227,15 @@ class DocumentOperations:
                 d.book_page_number,
                 d.recorded_at,
                 d.pdf_url,
+                d.pdf_storage_key,
+                d.pdf_rel_path,
                 d.legal_description
             FROM documents d
             LEFT JOIN ocr_results o ON o.document_id = d.id
             WHERE o.id IS NULL
             AND d.pdf_url IS NOT NULL
             AND d.document_type != ALL({excluded_param})
+            AND COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'
             {date_filter}
             ORDER BY d.recorded_at DESC
             LIMIT ${param_idx}
@@ -254,6 +249,7 @@ class DocumentOperations:
         limit: int = 100,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        county: Optional[str] = None,
         excluded_types: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
@@ -277,8 +273,20 @@ class DocumentOperations:
             param_idx += 1
 
         if end_date:
-            date_filter += f" AND d.recorded_at <= ${param_idx}::timestamptz"
+            date_filter += f" AND d.recorded_at < (${param_idx}::timestamptz + interval '1 day')"
             params.append(end_date)
+            param_idx += 1
+
+        if county:
+            date_filter += (
+                f" AND d.county_id = ("
+                f"SELECT id FROM counties "
+                f"WHERE lower(slug) = lower(${param_idx}::text) "
+                f"OR lower(code) = lower(${param_idx}::text) "
+                f"OR lower(name) = lower(${param_idx}::text) "
+                f"LIMIT 1)"
+            )
+            params.append(county)
             param_idx += 1
 
         params.append(limit)
@@ -291,6 +299,8 @@ class DocumentOperations:
                 d.book_page_number,
                 d.recorded_at,
                 d.pdf_url,
+                d.pdf_storage_key,
+                d.pdf_rel_path,
                 d.legal_description,
                 o.id as ocr_result_id
             FROM documents d
@@ -391,6 +401,7 @@ class DocumentOperations:
         mode: str = "new",
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        county: Optional[str] = None,
         excluded_types: Optional[List[str]] = None,
         included_types: Optional[List[str]] = None,
         uploaded_after: Optional[str] = None,
@@ -403,7 +414,7 @@ class DocumentOperations:
         applied in 'new' mode, since the exact COUNT query scans millions
         of rows. Falls back to exact count when filters are present.
         """
-        has_filters = any([start_date, end_date, included_types,
+        has_filters = any([start_date, end_date, county, included_types,
                           uploaded_after, uploaded_before, reprocess_before])
 
         # Fast path: approximate count from pg_class stats (~0.1s vs ~25s)
@@ -428,7 +439,17 @@ class DocumentOperations:
         if start_date:
             f.add("d.recorded_at >= ${idx}::timestamptz", start_date)
         if end_date:
-            f.add("d.recorded_at <= ${idx}::timestamptz", end_date)
+            f.add("d.recorded_at < (${idx}::timestamptz + interval '1 day')", end_date)
+        if county:
+            f.add(
+                "d.county_id = ("
+                "SELECT id FROM counties "
+                "WHERE lower(slug) = lower(${idx}::text) "
+                "OR lower(code) = lower(${idx}::text) "
+                "OR lower(name) = lower(${idx}::text) "
+                "LIMIT 1)",
+                county,
+            )
         if uploaded_after:
             f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
@@ -436,6 +457,7 @@ class DocumentOperations:
 
         if mode == "new":
             f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
+            f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
 
             query = f"""
                 SELECT COUNT(*) FROM documents d
@@ -475,6 +497,7 @@ class DocumentOperations:
         chunk_size: int = 500,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        county: Optional[str] = None,
         excluded_types: Optional[List[str]] = None,
         included_types: Optional[List[str]] = None,
         uploaded_after: Optional[str] = None,
@@ -493,7 +516,7 @@ class DocumentOperations:
             mode: "new" for unprocessed, "reprocess" for existing
             chunk_size: Number of documents per chunk
             start_date: Filter recorded_at >= date
-            end_date: Filter recorded_at <= date
+            end_date: Filter recorded_at through the full date
             excluded_types: Document types to exclude
             included_types: Document types to include (overrides exclusion)
             uploaded_after: Filter created_at >= date
@@ -511,6 +534,7 @@ class DocumentOperations:
                 chunk_size=chunk_size,
                 start_date=start_date,
                 end_date=end_date,
+                county=county,
                 excluded_types=excluded_types,
                 included_types=included_types,
                 uploaded_after=uploaded_after,
@@ -531,7 +555,17 @@ class DocumentOperations:
         if start_date:
             f.add("d.recorded_at >= ${idx}::timestamptz", start_date)
         if end_date:
-            f.add("d.recorded_at <= ${idx}::timestamptz", end_date)
+            f.add("d.recorded_at < (${idx}::timestamptz + interval '1 day')", end_date)
+        if county:
+            f.add(
+                "d.county_id = ("
+                "SELECT id FROM counties "
+                "WHERE lower(slug) = lower(${idx}::text) "
+                "OR lower(code) = lower(${idx}::text) "
+                "OR lower(name) = lower(${idx}::text) "
+                "LIMIT 1)",
+                county,
+            )
         if uploaded_after:
             f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
@@ -544,6 +578,7 @@ class DocumentOperations:
             )
 
         f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
+        f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
 
         limit_idx = f.next_idx
         all_params = f.params + [chunk_size]
@@ -556,6 +591,8 @@ class DocumentOperations:
                 d.book_page_number,
                 d.recorded_at,
                 d.pdf_url,
+                d.pdf_storage_key,
+                d.pdf_rel_path,
                 d.legal_description
             FROM documents d
             WHERE d.pdf_url IS NOT NULL
@@ -578,6 +615,7 @@ class DocumentOperations:
         chunk_size: int = 500,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        county: Optional[str] = None,
         excluded_types: Optional[List[str]] = None,
         included_types: Optional[List[str]] = None,
         uploaded_after: Optional[str] = None,
@@ -658,7 +696,17 @@ class DocumentOperations:
         if start_date:
             doc_f.add("d.recorded_at >= ${idx}::timestamptz", start_date)
         if end_date:
-            doc_f.add("d.recorded_at <= ${idx}::timestamptz", end_date)
+            doc_f.add("d.recorded_at < (${idx}::timestamptz + interval '1 day')", end_date)
+        if county:
+            doc_f.add(
+                "d.county_id = ("
+                "SELECT id FROM counties "
+                "WHERE lower(slug) = lower(${idx}::text) "
+                "OR lower(code) = lower(${idx}::text) "
+                "OR lower(name) = lower(${idx}::text) "
+                "LIMIT 1)",
+                county,
+            )
         if uploaded_after:
             doc_f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
@@ -672,6 +720,8 @@ class DocumentOperations:
                 d.book_page_number,
                 d.recorded_at,
                 d.pdf_url,
+                d.pdf_storage_key,
+                d.pdf_rel_path,
                 d.legal_description
             FROM documents d
             WHERE d.pdf_url IS NOT NULL
