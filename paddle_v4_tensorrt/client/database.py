@@ -96,6 +96,9 @@ class OCRDatabasePool:
             "total_queries": 0,
             "query_errors": 0,
         }
+        self._candidate_table_checked = False
+        self._candidate_table_available = False
+        self._candidate_source_cache = {}
 
     async def initialize(self):
         """Initialize the connection pool."""
@@ -119,6 +122,63 @@ class OCRDatabasePool:
             raise ValueError("DATABASE_URL must be set in environment")
 
         logger.info(f"Database pool initialized (max {self.max_connections} connections)")
+
+    async def _document_source_table(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        county: Optional[str] = None,
+    ) -> str:
+        """Use a staged OCR candidate table only when it matches this run."""
+        if not self._candidate_table_checked:
+            row = await self.fetchrow(
+                "SELECT to_regclass('public._ocr_candidate_documents') IS NOT NULL AS exists"
+            )
+            self._candidate_table_available = bool(row and row["exists"])
+            self._candidate_table_checked = True
+        if not self._candidate_table_available:
+            return "documents"
+
+        key = (start_date, end_date, county)
+        if key in self._candidate_source_cache:
+            return self._candidate_source_cache[key]
+
+        if start_date or end_date or county:
+            row = await self.fetchrow(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM _ocr_candidate_documents d
+                    WHERE ($1::text IS NULL OR d.recorded_at >= ($1::text)::timestamptz)
+                      AND ($2::text IS NULL OR d.recorded_at < (($2::text)::timestamptz + interval '1 day'))
+                      AND (
+                          $3::text IS NULL
+                          OR d.county_id = (
+                              SELECT id
+                              FROM counties
+                              WHERE lower(slug) = lower($3::text)
+                                 OR lower(code) = lower($3::text)
+                                 OR lower(name) = lower($3::text)
+                              LIMIT 1
+                          )
+                      )
+                    LIMIT 1
+                ) AS has_matching_candidates
+                """,
+                start_date,
+                end_date,
+                county,
+            )
+            if not row or not row["has_matching_candidates"]:
+                logger.info(
+                    "Ignoring local _ocr_candidate_documents table: no rows match current filters"
+                )
+                self._candidate_source_cache[key] = "documents"
+                return "documents"
+
+        logger.info("Using local _ocr_candidate_documents table for document selection")
+        self._candidate_source_cache[key] = "_ocr_candidate_documents"
+        return "_ocr_candidate_documents"
 
     async def close(self):
         """Close the connection pool."""
@@ -172,6 +232,14 @@ class DocumentOperations:
     def __init__(self, pool: OCRDatabasePool):
         self.pool = pool
 
+    async def _document_source_table(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        county: Optional[str] = None,
+    ) -> str:
+        return await self.pool._document_source_table(start_date, end_date, county)
+
     async def fetch_unprocessed_documents(
         self,
         limit: int = 100,
@@ -219,6 +287,7 @@ class DocumentOperations:
 
         params.append(limit)
 
+        source_table = await self._document_source_table(start_date, end_date, county)
         query = f"""
             SELECT
                 d.id,
@@ -230,7 +299,7 @@ class DocumentOperations:
                 d.pdf_storage_key,
                 d.pdf_rel_path,
                 d.legal_description
-            FROM documents d
+            FROM {source_table} d
             LEFT JOIN ocr_results o ON o.document_id = d.id
             WHERE o.id IS NULL
             AND d.pdf_url IS NOT NULL
@@ -428,6 +497,10 @@ class DocumentOperations:
             return max(row["approx_missing"], 0) if row else 0
 
         # Exact count when filters are applied
+        source_table = (
+            "documents" if (uploaded_after or uploaded_before)
+            else await self._document_source_table(start_date, end_date, county)
+        )
         excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
 
         f = QueryFilter()
@@ -460,7 +533,7 @@ class DocumentOperations:
             f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
 
             query = f"""
-                SELECT COUNT(*) FROM documents d
+                SELECT COUNT(*) FROM {source_table} d
                 WHERE d.pdf_url IS NOT NULL
                 {f.where_clause}
             """
@@ -545,6 +618,10 @@ class DocumentOperations:
             )
 
         # "new" mode: single query with NOT EXISTS
+        source_table = (
+            "documents" if (uploaded_after or uploaded_before)
+            else await self._document_source_table(start_date, end_date, county)
+        )
         excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
         f = QueryFilter()
 
@@ -594,7 +671,7 @@ class DocumentOperations:
                 d.pdf_storage_key,
                 d.pdf_rel_path,
                 d.legal_description
-            FROM documents d
+            FROM {source_table} d
             WHERE d.pdf_url IS NOT NULL
             {f.where_clause}
             ORDER BY d.recorded_at DESC, d.id DESC
