@@ -5,7 +5,7 @@ services:
       dockerfile: cloud/Dockerfile
     container_name: paddle_v4_trt_cloud_server
     ports:
-      - "8003:8000"
+      - "127.0.0.1:8003:8000"
     volumes:
       - /mnt/models/wake-county-pdfs:/data:ro
       - trt_cache:/app/trt_cache
