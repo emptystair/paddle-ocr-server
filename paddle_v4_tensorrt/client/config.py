@@ -88,7 +88,7 @@ class ClientConfig:
             # Processing
             mode=os.getenv("MODE", "new"),
             batch_size=int(os.getenv("BATCH_SIZE", "16")),
-            max_concurrent_batches=int(os.getenv("MAX_CONCURRENT_BATCHES", "3")),
+            max_concurrent_batches=int(os.getenv("MAX_CONCURRENT_BATCHES", "4")),
             status_poll_interval=float(os.getenv("STATUS_POLL_INTERVAL", "2.0")),
             stats_print_interval=float(os.getenv("STATS_PRINT_INTERVAL", "30.0")),
 

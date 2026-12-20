@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-PP-OCRv4 + TensorRT via ONNX Runtime Server
+PP-OCRv4/v5 + TensorRT via ONNX Runtime Server
 
 Direct ONNX Runtime sessions with TensorRT Execution Provider — no RapidOCR wrapper.
-Reimplements the detection → classification → recognition pipeline from scratch.
+Reimplements the detection → recognition pipeline from scratch.
 
-Architecture: N worker threads share a single OCREngine (ONNX Runtime sessions are
-thread-safe — the GIL is released during inference). Each thread gets its own
-PDFRenderer (pypdfium2 is not thread-safe). Numpy arrays pass directly between
-threads — no shared memory needed.
+Architecture: N worker threads share NUM_ENGINES OCREngine instances (ONNX Runtime
+sessions are thread-safe and release the GIL during GPU inference). Each thread owns
+a private PDFRenderer (pypdfium2 is not thread-safe). Explicit TensorRT dynamic
+shape profiles eliminate shape snapping and multi-hour warmup rebuilds, and a fused
+GPU TopK(k=1) recognition head avoids copying (B, T, 18385) logits over PCIe.
 """
 
+from contextlib import asynccontextmanager
 import os
 import asyncio
 import math
@@ -24,6 +26,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from collections import OrderedDict
+import subprocess
 import threading
 import queue
 from loguru import logger
@@ -32,43 +35,57 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import psutil
-import GPUtil
 from pyclipper import PyclipperOffset, JT_ROUND, ET_CLOSEDPOLYGON
-from shapely.geometry import Polygon
 
-# Configure logger
-logger.add("page_ocr_v4_trt.log", rotation="100 MB", retention="7 days", level="INFO")
+# Configure logger (enqueue=True for thread/process-safe rotation)
+logger.add("page_ocr_v4_trt.log", rotation="100 MB", retention="7 days", level="INFO", enqueue=True)
 
 # Server configuration
 CONFIG = {
-    "NUM_WORKERS": int(os.getenv("NUM_WORKERS", "4")),
+    "NUM_WORKERS": int(os.getenv("NUM_WORKERS", "8")),
     "NUM_ENGINES": int(os.getenv("NUM_ENGINES", "2")),
     "DPI": int(os.getenv("DPI", "100")),
     "PAGE_QUEUE_SIZE": int(os.getenv("PAGE_QUEUE_SIZE", "100")),
     "MAX_PAGE_WIDTH": int(os.getenv("MAX_PAGE_WIDTH", "2200")),
     "MAX_PAGE_HEIGHT": int(os.getenv("MAX_PAGE_HEIGHT", "2800")),
     "SERVER_PORT": int(os.getenv("SERVER_PORT", "8000")),
-    "INSTANCE_ID": os.getenv("INSTANCE_ID", "v4_tensorrt"),
+    "INSTANCE_ID": os.getenv("INSTANCE_ID", "v5_tensorrt"),
     "DET_DB_THRESH": float(os.getenv("DET_DB_THRESH", "0.3")),
     "DET_DB_BOX_THRESH": float(os.getenv("DET_DB_BOX_THRESH", "0.5")),
     "DET_DB_UNCLIP_RATIO": float(os.getenv("DET_DB_UNCLIP_RATIO", "1.6")),
+    "DET_LIMIT_SIDE_LEN": int(os.getenv("DET_LIMIT_SIDE_LEN", "1920")),
+    "DET_MIN_SIDE_LEN": int(os.getenv("DET_MIN_SIDE_LEN", "64")),
     "PDF_CACHE_SIZE": int(os.getenv("PDF_CACHE_SIZE", "50")),
     "TEXT_SCORE": float(os.getenv("TEXT_SCORE", "0.3")),
-    "CLS_THRESH": float(os.getenv("CLS_THRESH", "0.9")),
-    "REC_BATCH_SIZE": int(os.getenv("REC_BATCH_SIZE", "6")),
+    "REC_BATCH_SIZE": int(os.getenv("REC_BATCH_SIZE", "8")),
+    "REC_WIDTH_STEP": int(os.getenv("REC_WIDTH_STEP", "128")),
+    "REC_MIN_WIDTH": int(os.getenv("REC_MIN_WIDTH", "320")),
+    "REC_MAX_WIDTH": int(os.getenv("REC_MAX_WIDTH", "3200")),
     "DET_MODEL_PATH": os.getenv("DET_MODEL_PATH", "/app/models/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx"),
     "REC_MODEL_PATH": os.getenv("REC_MODEL_PATH", "/app/models/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx"),
-    "CLS_MODEL_PATH": os.getenv("CLS_MODEL_PATH", "/app/models/PP-OCRv4/ch_ppocr_mobile_v2.0_cls_infer.onnx"),
     "REC_KEYS_PATH": os.getenv("REC_KEYS_PATH", "/app/models/PP-OCRv4/ppocr_keys_v1.txt"),
+    "DET_TRT_MIN_SHAPE": os.getenv("DET_TRT_MIN_SHAPE", "x:1x3x64x64"),
+    "DET_TRT_OPT_SHAPE": os.getenv("DET_TRT_OPT_SHAPE", "x:1x3x1408x832"),
+    "DET_TRT_MAX_SHAPE": os.getenv("DET_TRT_MAX_SHAPE", "x:1x3x1920x1920"),
+    "REC_TRT_MIN_SHAPE": os.getenv("REC_TRT_MIN_SHAPE", "x:1x3x48x64"),
+    "REC_TRT_OPT_SHAPE": os.getenv("REC_TRT_OPT_SHAPE", "x:4x3x48x512"),
+    "REC_TRT_MAX_SHAPE": os.getenv("REC_TRT_MAX_SHAPE", "x:16x3x48x3200"),
 }
+
+# Precomputed ImageNet normalization constants for detection: (img/255 - mean) / std
+_DET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_DET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_DET_SCALE = (1.0 / (255.0 * _DET_STD)).reshape(1, 1, 3)
+_DET_SHIFT = (-_DET_MEAN / _DET_STD).reshape(1, 1, 3)
+_REC_SCALE = np.float32(1.0 / 127.5)
 
 # Global state
 page_queue = None
 result_queue = None
 job_manager = None
 stop_event = threading.Event()
-
-app = FastAPI(title=f"PP-OCRv4 TensorRT Server - {CONFIG['INSTANCE_ID']}", version="2.0.0")
+# libpdfium has global non-thread-safe C++ state; serialize all pdfium calls.
+_PDFIUM_LOCK = threading.Lock()
 
 
 class OCRRequest(BaseModel):
@@ -112,7 +129,11 @@ dispatcher_stop = threading.Event()
 # OCR Pipeline — direct ONNX Runtime with TensorRT EP
 # ---------------------------------------------------------------------------
 
-def create_ort_session(model_path: str, use_trt: bool = True) -> ort.InferenceSession:
+def create_ort_session(
+    model_path: str,
+    use_trt: bool = True,
+    trt_profile: Optional[Tuple[str, str, str]] = None,
+) -> ort.InferenceSession:
     """Create an ONNX Runtime session with TensorRT → CUDA → CPU fallback."""
     sess_opts = ort.SessionOptions()
     sess_opts.log_severity_level = 3  # Warning level
@@ -129,6 +150,11 @@ def create_ort_session(model_path: str, use_trt: bool = True) -> ort.InferenceSe
             "trt_engine_cache_enable": "True",
             "trt_engine_cache_path": os.getenv("TRT_ENGINE_CACHE_PATH", "/app/trt_cache"),
         }
+        if trt_profile is not None:
+            min_s, opt_s, max_s = trt_profile
+            trt_opts["trt_profile_min_shapes"] = min_s
+            trt_opts["trt_profile_opt_shapes"] = opt_s
+            trt_opts["trt_profile_max_shapes"] = max_s
         providers.append(("TensorrtExecutionProvider", trt_opts))
 
     if "CUDAExecutionProvider" in available:
@@ -159,32 +185,27 @@ def load_character_list(keys_path: str) -> List[str]:
 
 # -- Detection pre/post-processing --
 
-def det_preprocess(img: np.ndarray, target_shape: Tuple[int, int] = None) -> Tuple[np.ndarray, float, float]:
-    """Resize, normalize, transpose for detection model."""
+def det_preprocess(img: np.ndarray, config: dict) -> Tuple[np.ndarray, float, float]:
+    """Resize, normalize, transpose for detection model.
+
+    Always produces multiples of 32 within [DET_MIN_SIDE_LEN, DET_LIMIT_SIDE_LEN],
+    guaranteed to lie within the explicit TensorRT dynamic profile without snapping.
+    """
     h, w = img.shape[:2]
+    limit = config["DET_LIMIT_SIDE_LEN"]
+    min_side = config["DET_MIN_SIDE_LEN"]
+    max_side = max(h, w)
 
-    if target_shape is not None:
-        resize_h, resize_w = target_shape
-    else:
-        # Fixed limit_side_len to match paddle_v3
-        limit = int(os.getenv("DET_LIMIT_SIDE_LEN", "1920"))
-        max_side = max(h, w)
-
-        ratio = 1.0
-        if max_side > limit:
-            ratio = limit / max_side
-
-        resize_h = max(int(round(h * ratio / 32) * 32), 32)
-        resize_w = max(int(round(w * ratio / 32) * 32), 32)
+    ratio = limit / max_side if max_side > limit else 1.0
+    resize_h = min(max(int(round(h * ratio / 32) * 32), min_side), limit)
+    resize_w = min(max(int(round(w * ratio / 32) * 32), min_side), limit)
 
     resized = cv2.resize(img, (resize_w, resize_h))
-    # ImageNet normalization (PaddleOCR det standard)
-    normed = resized.astype(np.float32) / 255.0
-    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    normed = (normed - mean) / std
-    # HWC → CHW, add batch
-    tensor = normed.transpose((2, 0, 1))[np.newaxis, ...]
+    # Fused ImageNet normalization in-place (1 float32 allocation instead of 3)
+    normed = resized.astype(np.float32)
+    normed *= _DET_SCALE
+    normed += _DET_SHIFT
+    tensor = np.ascontiguousarray(normed.transpose((2, 0, 1)))[np.newaxis, ...]
     return tensor, h / resize_h, w / resize_w
 
 
@@ -220,11 +241,15 @@ def _box_score_fast(pred: np.ndarray, box: np.ndarray) -> float:
 
 
 def _unclip(box: np.ndarray, unclip_ratio: float) -> np.ndarray:
-    """Expand polygon using Clipper library."""
-    poly = Polygon(box)
-    if poly.area == 0:
+    """Expand polygon using Clipper library (OpenCV area/perimeter instead of Shapely)."""
+    box_f = box.astype(np.float32)
+    area = cv2.contourArea(box_f)
+    if area <= 0:
         return box
-    distance = poly.area * unclip_ratio / poly.length
+    perimeter = cv2.arcLength(box_f, True)
+    if perimeter <= 0:
+        return box
+    distance = area * unclip_ratio / perimeter
     offset = PyclipperOffset()
     offset.AddPath(box.astype(int).tolist(), JT_ROUND, ET_CLOSEDPOLYGON)
     expanded = offset.Execute(distance)
@@ -269,7 +294,7 @@ def det_postprocess(pred: np.ndarray, src_h: int, src_w: int, config: dict) -> L
 
 # -- Crop text regions --
 
-def get_rotate_crop_image(img: np.ndarray, points: np.ndarray) -> np.ndarray:
+def get_rotate_crop_image(img: np.ndarray, points: np.ndarray) -> Optional[np.ndarray]:
     """Perspective-transform a 4-point box into a horizontal strip."""
     crop_w = int(max(np.linalg.norm(points[0] - points[1]),
                      np.linalg.norm(points[2] - points[3])))
@@ -286,246 +311,124 @@ def get_rotate_crop_image(img: np.ndarray, points: np.ndarray) -> np.ndarray:
     return dst
 
 
-# -- Classification pre/post-processing --
-
-def cls_preprocess(img: np.ndarray) -> np.ndarray:
-    """Resize and normalize for classifier. Returns (1, 3, 48, 192)."""
-    img_h, img_w = 48, 192
-    h, w = img.shape[:2]
-    ratio = w / float(h)
-    resized_w = min(int(math.ceil(img_h * ratio)), img_w)
-    resized = cv2.resize(img, (resized_w, img_h)).astype(np.float32)
-    resized = resized.transpose((2, 0, 1)) / 127.5 - 1.0
-    padded = np.zeros((3, img_h, img_w), dtype=np.float32)
-    padded[:, :, :resized_w] = resized
-    return padded[np.newaxis, ...]
-
-
 # -- Recognition pre/post-processing --
 
-def rec_preprocess(img: np.ndarray, max_wh_ratio: float) -> np.ndarray:
-    """Resize and normalize for recognizer. Returns (1, 3, 48, W).
-
-    Width is quantized to the nearest multiple of 128 (capped at 3200) so that
-    TensorRT only needs to compile a small fixed set of engines (25 widths)
-    instead of one per unique pixel width.
-    """
+def rec_preprocess_batch(crops: List[np.ndarray], quant_w: int) -> np.ndarray:
+    """Resize, normalize, and pack a batch of crops directly into (B, 3, 48, quant_w)."""
     img_h = 48
-    img_w = int(img_h * max_wh_ratio)
-    # Quantize to nearest multiple of 128, min 128, max 3200
-    img_w = min(max(((img_w + 127) // 128) * 128, 128), 3200)
-    h, w = img.shape[:2]
-    ratio = w / float(h)
-    resized_w = min(int(math.ceil(img_h * ratio)), img_w)
-    resized = cv2.resize(img, (resized_w, img_h)).astype(np.float32)
-    resized = resized.transpose((2, 0, 1)) / 127.5 - 1.0
-    padded = np.zeros((3, img_h, img_w), dtype=np.float32)
-    padded[:, :, :resized_w] = resized
-    return padded
+    batch_tensor = np.zeros((len(crops), 3, img_h, quant_w), dtype=np.float32)
+    for j, img in enumerate(crops):
+        h, w = img.shape[:2]
+        resized_w = min(int(math.ceil(img_h * (w / float(h)))), quant_w)
+        resized = cv2.resize(img, (resized_w, img_h)).astype(np.float32)
+        resized *= _REC_SCALE
+        resized -= 1.0
+        batch_tensor[j, :, :, :resized_w] = resized.transpose((2, 0, 1))
+    return batch_tensor
 
 
-def ctc_decode(preds: np.ndarray, char_list: List[str]) -> List[Tuple[str, float]]:
-    """CTC greedy decode: argmax → remove duplicates & blanks."""
-    pred_idxs = preds.argmax(axis=2)   # (B, T)
-    pred_probs = preds.max(axis=2)     # (B, T)
+def ctc_decode_indices(
+    pred_idxs: np.ndarray,
+    pred_probs: np.ndarray,
+    char_list: List[str],
+) -> List[Tuple[str, float]]:
+    """CTC greedy decode from pre-computed (B, T) argmax indices and probabilities."""
     results = []
     for b in range(pred_idxs.shape[0]):
         idxs = pred_idxs[b]
         probs = pred_probs[b]
-        # Remove duplicates
         selection = np.ones(len(idxs), dtype=bool)
         selection[1:] = idxs[1:] != idxs[:-1]
-        # Remove blank (index 0)
         selection &= idxs != 0
-        chars = [char_list[i] for i in idxs[selection]]
-        conf_list = probs[selection]
-        text = "".join(chars)
-        conf = float(np.mean(conf_list)) if len(conf_list) > 0 else 0.0
+        sel_idxs = idxs[selection]
+        if len(sel_idxs) == 0:
+            results.append(("", 0.0))
+            continue
+        text = "".join(char_list[i] for i in sel_idxs)
+        conf = float(probs[selection].mean())
         results.append((text, conf))
     return results
 
 
-# Common detection input shapes from Wake County dataset at DPI=100.
-# Covers ~99.9% of pages. Each shape triggers a TRT engine compilation
-# on first encounter (~1-3 min each), so we warm them up at startup.
-WARMUP_DET_SHAPES = [
-    (1408, 832),   # 69.0% of pages
-    (1408, 864),   # 26.4%
-    (1792, 2400),  #  2.2%
-    (1984, 2400),  #  0.7%
-    (1440, 896),   #  0.7%
-    (1408, 896),   #  0.7%
-    (1440, 928),   #  0.1%
-    (2400, 1792),  #  0.1%
-    (1088, 832),   #  0.1%
-    (1440, 960),   #  0.1%
-]
-
-# Recognition widths quantized to multiples of 64 (matching rec_preprocess).
-# Warm up ALL possible bucket widths so TRT engines are compiled once at startup.
-REC_WIDTH_STEP = int(os.getenv("REC_WIDTH_STEP", "128"))
-WARMUP_REC_WIDTHS = list(range(REC_WIDTH_STEP, 3200 + 1, REC_WIDTH_STEP))
-
-# Detection input shapes to pre-cache for TRT.
-# Profiled from 3.47M PDFs — top 50 shapes cover 99.7% of all pages.
-# Format: (H, W) — these are the resized dimensions after det_preprocess.
-WARMUP_DET_SHAPES = [
-    # Original 20 shapes (modern documents, 95% of corpus)
-    (1408, 832),   # 35.9%
-    (1408, 864),   # 30.5%
-    (1088, 832),   # 9.8%
-    (1376, 832),   # 7.1%
-    (1088, 864),   # 3.9%
-    (1376, 864),   # 3.3%
-    (1472, 1920),  # 1.5%
-    (1120, 832),   # 1.4%
-    (1504, 1920),  # 1.3%
-    (1120, 864),   # 1.2%
-    (1536, 1920),  # 1.0%
-    (1408, 896),   # 0.8%
-    (1440, 896),   # 0.7%
-    (1600, 1920),  # 0.5%
-    (1440, 1920),  # 0.4%
-    (1440, 928),   # 0.3%
-    (1472, 960),   # 0.2%
-    (1152, 832),   # 0.1%
-    (1504, 1024),  # 0.1%
-    (1568, 1920),  # 0.1%
-    # Additional 30 shapes (pre-2000 documents, oversized/non-standard pages)
-    (1088, 896),   # 45.5K pages
-    (1632, 1056),  # 44.7K pages
-    (1440, 864),   # 37.8K pages
-    (1632, 1024),  # 34.0K pages
-    (1472, 992),   # 32.8K pages
-    (1632, 1152),  # 25.1K pages
-    (1504, 928),   # 19.3K pages
-    (1600, 928),   # 17.3K pages
-    (1568, 960),   # 16.8K pages
-    (1568, 928),   # 16.6K pages
-    (1792, 1152),  # 13.5K pages
-    (1152, 864),   # 7.0K pages
-    (1120, 896),   # 6.3K pages
-    (1696, 1088),  # 5.4K pages
-    (1696, 1184),  # 5.1K pages
-    (1760, 1120),  # 4.5K pages
-    (1504, 960),   # 3.5K pages
-    (1504, 992),   # 3.4K pages
-    (1792, 1184),  # 2.6K pages
-    (1280, 1920),  # 2.5K pages
-    (1152, 896),   # 2.4K pages
-    (1792, 1120),  # 2.4K pages
-    (1472, 928),   # 2.3K pages
-    (1216, 960),   # 2.0K pages
-    (1600, 992),   # 1.9K pages
-    (1056, 832),   # 1.8K pages
-    (1472, 896),   # 1.8K pages
-    (1184, 832),   # 1.7K pages
-    (1440, 960),   # 1.5K pages
-    (1440, 832),   # 1.3K pages
-]
-
-# Set of all warmed-up shapes for fast lookup in workers.
-# Pages with det input shapes not in this set are skipped to avoid
-# multi-minute TRT engine compilation stalling the pipeline.
-CACHED_DET_SHAPES = set(WARMUP_DET_SHAPES)
+def ctc_decode(preds: np.ndarray, char_list: List[str]) -> List[Tuple[str, float]]:
+    """CTC greedy decode for legacy 3D (B, T, V) softmax probability output."""
+    pred_idxs = preds.argmax(axis=2)
+    pred_probs = np.take_along_axis(preds, pred_idxs[..., None], axis=2)[..., 0]
+    return ctc_decode_indices(pred_idxs, pred_probs, char_list)
 
 
-def find_nearest_cached_shape(shape: Tuple[int, int]) -> Tuple[int, int]:
-    """Find the closest cached det shape by L2 distance."""
-    best, best_dist = None, float("inf")
-    for cached in CACHED_DET_SHAPES:
-        dist = (shape[0] - cached[0]) ** 2 + (shape[1] - cached[1]) ** 2
-        if dist < best_dist:
-            best, best_dist = cached, dist
-    return best
-
-
-def det_input_shape(img_h: int, img_w: int) -> Tuple[int, int]:
-    """Compute the det model input shape for a given image, matching det_preprocess logic."""
-    limit = int(os.getenv("DET_LIMIT_SIDE_LEN", "1920"))
-    max_side = max(img_h, img_w)
-    ratio = 1.0
-    if max_side > limit:
-        ratio = limit / max_side
-    resize_h = max(int(round(img_h * ratio / 32) * 32), 32)
-    resize_w = max(int(round(img_w * ratio / 32) * 32), 32)
-    return (resize_h, resize_w)
-
-
-def warmup_trt_engines(config: dict):
-    """Pre-compile TRT engines for common input shapes.
-
-    Runs in the main process BEFORE workers start, so engines are cached
-    and workers load them instantly without GPU contention.
-    """
-    cache_path = os.getenv("TRT_ENGINE_CACHE_PATH", "/app/trt_cache")
-    existing = set(os.listdir(cache_path)) if os.path.isdir(cache_path) else set()
-    if existing:
-        engine_count = sum(1 for f in existing if f.endswith(".engine"))
-        logger.info(f"TRT cache already has {engine_count} engines — checking if warmup needed")
-
-    logger.info("=== TRT Engine Warmup: det + rec models ===")
-    t_start = time.time()
-
-    # Warm up detection model for common page shapes
-    det_session = create_ort_session(config["DET_MODEL_PATH"], use_trt=True)
-    det_input = det_session.get_inputs()[0].name
-
-    for h, w in WARMUP_DET_SHAPES:
-        logger.info(f"Warming up DET model (1, 3, {h}, {w})...")
-        dummy_det = np.random.randn(1, 3, h, w).astype(np.float32)
-        det_session.run(None, {det_input: dummy_det})
-        logger.info(f"  DET ({h}x{w}) warmup done")
-
-    del det_session
-
-    # Warm up recognition model for all quantized widths
-    rec_session = create_ort_session(config["REC_MODEL_PATH"], use_trt=True)
-    rec_input = rec_session.get_inputs()[0].name
-
-    rec_batch_size = config.get("REC_BATCH_SIZE", 1)
-    warmup_batches = [1]
-    if rec_batch_size > 1:
-        warmup_batches.append(rec_batch_size)
-    for bs in warmup_batches:
-        for w in WARMUP_REC_WIDTHS:
-            logger.info(f"Warming up REC model ({bs}, 3, 48, {w})...")
-            dummy_rec = np.random.randn(bs, 3, 48, w).astype(np.float32)
-            rec_session.run(None, {rec_input: dummy_rec})
-            logger.info(f"  REC ({bs}x{w}) warmup done")
-
-    elapsed = time.time() - t_start
-    new_engines = set(os.listdir(cache_path)) if os.path.isdir(cache_path) else set()
-    new_count = sum(1 for f in (new_engines - existing) if f.endswith(".engine"))
-    logger.info(f"=== TRT Warmup complete: {new_count} new engines in {elapsed:.1f}s ===")
-
-    del rec_session
+def _parse_max_batch(shape_spec: str) -> int:
+    """Extract max batch size from TRT shape spec like 'x:16x3x48x3200'."""
+    try:
+        dims = shape_spec.split(":", 1)[1].split("x")
+        return max(int(dims[0]), 1)
+    except Exception:
+        return 16
 
 
 class OCREngine:
-    """Direct ONNX Runtime OCR pipeline with TensorRT EP."""
+    """Direct ONNX Runtime OCR pipeline with TensorRT EP (det + rec, no cls)."""
 
     def __init__(self, config: dict):
         self.config = config
-        logger.info("Creating sessions: det=TRT+CUDA, cls=CUDA, rec=TRT+CUDA...")
-        self.det_session = create_ort_session(config["DET_MODEL_PATH"], use_trt=True)
-        self.cls_session = create_ort_session(config["CLS_MODEL_PATH"], use_trt=False)
-        self.rec_session = create_ort_session(config["REC_MODEL_PATH"], use_trt=True)
+        det_profile = (
+            config["DET_TRT_MIN_SHAPE"],
+            config["DET_TRT_OPT_SHAPE"],
+            config["DET_TRT_MAX_SHAPE"],
+        )
+        rec_profile = (
+            config["REC_TRT_MIN_SHAPE"],
+            config["REC_TRT_OPT_SHAPE"],
+            config["REC_TRT_MAX_SHAPE"],
+        )
+        logger.info("Creating sessions: det=TRT+CUDA, rec=TRT+CUDA (cls disabled)...")
+        self.det_session = create_ort_session(
+            config["DET_MODEL_PATH"], use_trt=True, trt_profile=det_profile
+        )
+        self.rec_session = create_ort_session(
+            config["REC_MODEL_PATH"], use_trt=True, trt_profile=rec_profile
+        )
 
         self.det_input_name = self.det_session.get_inputs()[0].name
-        self.cls_input_name = self.cls_session.get_inputs()[0].name
         self.rec_input_name = self.rec_session.get_inputs()[0].name
 
+        rec_outputs = self.rec_session.get_outputs()
+        self.rec_has_gpu_argmax = len(rec_outputs) == 2
+        if self.rec_has_gpu_argmax:
+            # Determine which output is indices (int) vs probs (float)
+            t0 = rec_outputs[0].type
+            self._idx_out_pos = 0 if "int" in t0 else 1
+            self._prob_out_pos = 1 - self._idx_out_pos
+            logger.info(
+                f"REC model uses fused GPU argmax/topk outputs: "
+                f"{[(o.name, o.type) for o in rec_outputs]}"
+            )
+        else:
+            logger.info("REC model outputs raw logits (CPU argmax fallback)")
+
+        self.max_rec_batch = min(
+            config["REC_BATCH_SIZE"],
+            _parse_max_batch(config["REC_TRT_MAX_SHAPE"]),
+        )
         self.char_list = load_character_list(config["REC_KEYS_PATH"])
         logger.info(f"Loaded {len(self.char_list)} characters for CTC decoding")
 
-    def __call__(self, img: np.ndarray, det_target_shape: Tuple[int, int] = None):
+    def warmup(self):
+        """Run one dummy inference per model to compile/load TRT engines + cuDNN kernels."""
+        t0 = time.time()
+        dummy_det = np.zeros((1, 3, 1408, 832), dtype=np.float32)
+        self.det_session.run(None, {self.det_input_name: dummy_det})
+        dummy_rec = np.zeros((1, 3, 48, 512), dtype=np.float32)
+        self.rec_session.run(None, {self.rec_input_name: dummy_rec})
+        logger.info(f"Engine warmup complete in {time.time() - t0:.1f}s")
+
+    def __call__(self, img: np.ndarray):
         """Run full OCR pipeline. Returns list of [bbox, text, confidence]."""
         t0 = time.time()
         src_h, src_w = img.shape[:2]
 
-        # 1. Detection
-        det_input, ratio_h, ratio_w = det_preprocess(img, target_shape=det_target_shape)
+        # 1. Detection (native aspect ratio within explicit TRT dynamic profile)
+        det_input, _, _ = det_preprocess(img, self.config)
         det_output = self.det_session.run(None, {self.det_input_name: det_input})[0]
         boxes = det_postprocess(det_output, src_h, src_w, self.config)
 
@@ -548,43 +451,44 @@ class OCREngine:
             return [], time.time() - t0
 
         # 3. Classification (orientation check) — DISABLED
-        # paddle_v3 uses use_textline_orientation=False and achieves 99.1%.
-        # The cls model is unreliable on thin crops at low DPI and can
-        # incorrectly flip right-side-up text, causing worse results.
+        # Matches paddle_v3's use_textline_orientation=False (99.0% vs gold).
 
-        # 4. Recognition (batched by quantized width)
-        # Group crops by their quantized target width so all crops in a batch
-        # have the same padded dimensions — critical for TRT accuracy.
-        batch_size = self.config["REC_BATCH_SIZE"]
-        rec_results = [None] * len(crop_imgs)
-
-        # Compute quantized width for each crop
+        # 4. Recognition (width-grouped batching — identical padding to batch=1)
+        batch_size = self.max_rec_batch
+        step = self.config["REC_WIDTH_STEP"]
+        min_w = self.config["REC_MIN_WIDTH"]
+        max_w = self.config["REC_MAX_WIDTH"]
+        min_ratio = min_w / 48.0
         img_h = 48
-        width_groups = {}  # quantized_width -> list of (idx, crop)
+
+        rec_results = [None] * len(crop_imgs)
+        width_groups: Dict[int, List[int]] = {}
         for i, crop in enumerate(crop_imgs):
             h, w = crop.shape[:2]
-            wh_ratio = max(w / max(h, 1), 320.0 / 48.0)
+            wh_ratio = max(w / max(h, 1), min_ratio)
             target_w = int(img_h * wh_ratio)
-            step = REC_WIDTH_STEP
-            quant_w = min(max(((target_w + step - 1) // step) * step, step), 3200)
-            if quant_w not in width_groups:
-                width_groups[quant_w] = []
-            width_groups[quant_w].append(i)
+            quant_w = min(max(((target_w + step - 1) // step) * step, 64), max_w)
+            group = width_groups.get(quant_w)
+            if group is None:
+                width_groups[quant_w] = [i]
+            else:
+                group.append(i)
 
         for quant_w, group_indices in width_groups.items():
-            fixed_ratio = quant_w / img_h
             for beg in range(0, len(group_indices), batch_size):
-                end = min(len(group_indices), beg + batch_size)
-                batch_indices = group_indices[beg:end]
+                batch_indices = group_indices[beg:beg + batch_size]
+                batch_crops = [crop_imgs[idx] for idx in batch_indices]
+                batch_tensor = rec_preprocess_batch(batch_crops, quant_w)
 
-                batch = []
-                for idx in batch_indices:
-                    normed = rec_preprocess(crop_imgs[idx], fixed_ratio)
-                    batch.append(normed[np.newaxis, ...])
-                batch_tensor = np.concatenate(batch).astype(np.float32)
-
-                preds = self.rec_session.run(None, {self.rec_input_name: batch_tensor})[0]
-                decoded = ctc_decode(preds, self.char_list)
+                outputs = self.rec_session.run(None, {self.rec_input_name: batch_tensor})
+                if self.rec_has_gpu_argmax:
+                    decoded = ctc_decode_indices(
+                        outputs[self._idx_out_pos],
+                        outputs[self._prob_out_pos],
+                        self.char_list,
+                    )
+                else:
+                    decoded = ctc_decode(outputs[0], self.char_list)
 
                 for j, idx in enumerate(batch_indices):
                     rec_results[idx] = decoded[j]
@@ -618,39 +522,44 @@ class PDFRenderer:
             oldest_path = next(iter(self.pdf_cache))
             try:
                 self.pdf_cache[oldest_path].close()
-            except:
+            except Exception:
                 pass
             del self.pdf_cache[oldest_path]
         return pdf
 
     def cleanup(self):
-        for _, pdf in list(self.pdf_cache.items()):
-            try:
-                pdf.close()
-            except:
-                pass
-        self.pdf_cache.clear()
+        with _PDFIUM_LOCK:
+            for _, pdf in list(self.pdf_cache.items()):
+                try:
+                    pdf.close()
+                except Exception:
+                    pass
+            self.pdf_cache.clear()
+
+    def get_page_count(self, pdf_path: str) -> int:
+        with _PDFIUM_LOCK:
+            pdf = self._get_pdf(pdf_path)
+            return len(pdf)
 
     def render_page(self, pdf_path: str, page_num: int, dpi: int = None) -> Optional[np.ndarray]:
         """Render a PDF page to a numpy array (RGB, uint8)."""
         try:
             render_dpi = dpi or self.dpi
-            pdf = self._get_pdf(pdf_path)
-            if page_num >= len(pdf):
-                return None
-            page = pdf[page_num]
-            scale = render_dpi / 72
-            width = int(page.get_width() * scale)
-            height = int(page.get_height() * scale)
-            max_pixels = CONFIG["MAX_PAGE_WIDTH"] * CONFIG["MAX_PAGE_HEIGHT"] * 3
-            required = height * width * 3
-            if required > max_pixels:
-                fit = min(CONFIG["MAX_PAGE_WIDTH"] / width, CONFIG["MAX_PAGE_HEIGHT"] / height, 1.0)
-                scale *= fit
+            with _PDFIUM_LOCK:
+                pdf = self._get_pdf(pdf_path)
+                if page_num >= len(pdf):
+                    return None
+                page = pdf[page_num]
+                scale = render_dpi / 72
                 width = int(page.get_width() * scale)
                 height = int(page.get_height() * scale)
-            bitmap = page.render(scale=scale, rotation=0)
-            img = bitmap.to_numpy()[:, :, :3].copy()
+                max_pixels = CONFIG["MAX_PAGE_WIDTH"] * CONFIG["MAX_PAGE_HEIGHT"] * 3
+                required = height * width * 3
+                if required > max_pixels:
+                    fit = min(CONFIG["MAX_PAGE_WIDTH"] / width, CONFIG["MAX_PAGE_HEIGHT"] / height, 1.0)
+                    scale *= fit
+                bitmap = page.render(scale=scale, rotation=0)
+                img = bitmap.to_numpy()[:, :, :3].copy()
             return img
         except Exception as e:
             logger.error(f"Render failed page {page_num} of {pdf_path}: {e}")
@@ -661,32 +570,31 @@ class PDFRenderer:
 # Worker thread
 # ---------------------------------------------------------------------------
 
-def page_ocr_worker(worker_id: int, engine: OCREngine, task_queue: queue.Queue,
-                    result_queue: queue.Queue, stop_evt: threading.Event, config: dict):
+def page_ocr_worker(worker_id: int, engine: OCREngine, renderer: PDFRenderer,
+                    task_queue: queue.Queue, res_queue: queue.Queue,
+                    stop_evt: threading.Event, config: dict):
     """Worker thread: pulls PageTasks, renders PDF pages, runs OCR, posts results."""
-    renderer = PDFRenderer(config["DPI"], config["PDF_CACHE_SIZE"])
     logger.info(f"Worker {worker_id} ready")
 
     try:
         while not stop_evt.is_set():
             try:
                 task = task_queue.get(timeout=1)
-                if task is None:  # poison pill
+                if task is None:
                     break
                 result = _process_page(worker_id, task, engine, renderer)
-                result_queue.put(result)
+                res_queue.put(result)
             except queue.Empty:
                 continue
             except Exception as e:
                 logger.error(f"Worker {worker_id} error: {e}")
     finally:
-        renderer.cleanup()
         logger.info(f"Worker {worker_id} stopped")
 
 
 def _process_page(worker_id: int, task: PageTask, engine: OCREngine,
                   renderer: PDFRenderer) -> dict:
-    """Render one page and run OCR. Returns a result dict."""
+    """Render one page and run OCR. Returns a JSON-ready result dict."""
     t0 = time.time()
     try:
         img = renderer.render_page(task.pdf_path, task.page_num, task.dpi)
@@ -695,33 +603,32 @@ def _process_page(worker_id: int, task: PageTask, engine: OCREngine,
             return {"job_id": task.job_id, "page_num": task.page_num,
                     "pdf_path": task.pdf_path, "status": "error", "error": "Render failed"}
 
-        # Snap uncached det shapes to nearest cached shape
-        det_shape = det_input_shape(img.shape[0], img.shape[1])
-        det_target_shape = None
-        det_shape_snapped = False
-        if det_shape not in CACHED_DET_SHAPES:
-            snapped = find_nearest_cached_shape(det_shape)
-            logger.info(f"W{worker_id} pg{task.page_num}: snapping det shape {det_shape} -> {snapped} for {task.pdf_path}")
-            det_target_shape = snapped
-            det_shape_snapped = True
-
         t_ocr_start = time.time()
-        ocr_result, _ = engine(img, det_target_shape=det_target_shape)
-        text_lines = []
-        for line in ocr_result:
-            bbox, text, conf = line
-            if hasattr(bbox, "tolist"):
-                bbox = bbox.tolist()
-            text_lines.append({"text": text, "confidence": float(conf), "bbox": bbox})
+        ocr_result, _ = engine(img)
+        text_lines = [
+            {
+                "text": text,
+                "confidence": float(conf),
+                "bbox": bbox.tolist() if hasattr(bbox, "tolist") else bbox,
+            }
+            for bbox, text, conf in ocr_result
+        ]
 
         t_ocr = time.time() - t_ocr_start
-        logger.debug(f"W{worker_id} pg{task.page_num}: render={t_render:.3f}s ocr={t_ocr:.3f}s lines={len(text_lines)}")
-        result = {"job_id": task.job_id, "page_num": task.page_num, "pdf_path": task.pdf_path,
-                  "status": "success", "text_lines": text_lines, "process_time": time.time() - t0,
-                  "render_time": t_render, "ocr_time": t_ocr}
-        if det_shape_snapped:
-            result["det_shape_snapped"] = True
-        return result
+        logger.debug(
+            f"W{worker_id} pg{task.page_num}: render={t_render:.3f}s "
+            f"ocr={t_ocr:.3f}s lines={len(text_lines)}"
+        )
+        return {
+            "job_id": task.job_id,
+            "page_num": task.page_num,
+            "pdf_path": task.pdf_path,
+            "status": "success",
+            "text_lines": text_lines,
+            "process_time": time.time() - t0,
+            "render_time": t_render,
+            "ocr_time": t_ocr,
+        }
     except Exception as e:
         logger.error(f"Process page {task.page_num} failed: {e}")
         return {"job_id": task.job_id, "page_num": task.page_num,
@@ -729,7 +636,7 @@ def _process_page(worker_id: int, task: PageTask, engine: OCREngine,
 
 
 # ---------------------------------------------------------------------------
-# Job Manager (unchanged from rapid_paddle architecture)
+# Job Manager
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -852,7 +759,7 @@ class JobManager:
             now = time.time()
             done = [(jid, j["end_time"] or j["submit_time"])
                     for jid, j in self._jobs.items()
-                    if j["status"] in ("completed", "completed_with_errors", "failed")]
+                    if j["status"] in ("completed", "completed_with_errors", "partial", "failed")]
             done.sort(key=lambda x: x[1])
             to_rm = [jid for i, (jid, t) in enumerate(done)
                      if i < len(done) - max_jobs or now - t > max_age]
@@ -868,65 +775,6 @@ class JobManager:
 # ---------------------------------------------------------------------------
 # Server lifecycle & endpoints
 # ---------------------------------------------------------------------------
-
-@app.on_event("startup")
-async def startup_event():
-    global page_queue, result_queue, job_manager
-
-    logger.info(f"Starting PP-OCRv4 TensorRT server: {CONFIG['INSTANCE_ID']}")
-    logger.info(f"ONNX Runtime {ort.__version__}, available providers: {ort.get_available_providers()}")
-
-    # Warm up TRT engines in the main process BEFORE creating the shared engine.
-    # This compiles engines sequentially (no GPU contention) and caches them.
-    # The shared OCREngine then loads pre-compiled engines from cache instantly.
-    warmup_trt_engines(CONFIG)
-
-    job_manager = JobManager()
-
-    # Create shared OCREngine instances. Multiple engines reduce ORT session
-    # mutex contention while still sharing the GPU. With N engines, idle memory
-    # is ~N*3GB instead of ~21GB (8 separate processes).
-    num_engines = CONFIG["NUM_ENGINES"]
-    logger.info(f"Creating {num_engines} shared OCREngine(s)...")
-    engines = [OCREngine(CONFIG) for _ in range(num_engines)]
-
-    # cuDNN warmup on the first engine (all engines share the same GPU context)
-    logger.info("Running cuDNN warmup...")
-    t_warm = time.time()
-    e = engines[0]
-    dummy_det = np.random.randn(1, 3, 1408, 832).astype(np.float32)
-    e.det_session.run(None, {e.det_input_name: dummy_det})
-    dummy_cls = np.random.randn(1, 3, 48, 192).astype(np.float32)
-    e.cls_session.run(None, {e.cls_input_name: dummy_cls})
-    for w in [320, 480, 640, 960]:
-        dummy_rec = np.random.randn(1, 3, 48, w).astype(np.float32)
-        e.rec_session.run(None, {e.rec_input_name: dummy_rec})
-    logger.info(f"cuDNN warmup done ({time.time()-t_warm:.1f}s)")
-
-    page_queue = queue.Queue(maxsize=CONFIG["PAGE_QUEUE_SIZE"])
-    result_queue = queue.Queue()
-
-    workers = []
-    for i in range(CONFIG["NUM_WORKERS"]):
-        engine = engines[i % num_engines]
-        t = threading.Thread(
-            target=page_ocr_worker,
-            args=(i, engine, page_queue, result_queue, stop_event, CONFIG),
-            daemon=True,
-            name=f"OCRWorker-{i}",
-        )
-        t.start()
-        workers.append(t)
-    app.state.workers = workers
-    app.state.engines = engines
-
-    threading.Thread(target=process_results, daemon=True).start()
-    global dispatcher_thread
-    dispatcher_thread = threading.Thread(target=dispatcher_loop, daemon=True, name="Dispatcher")
-    dispatcher_thread.start()
-    logger.info(f"Server started with {CONFIG['NUM_WORKERS']} worker threads, "
-                f"{num_engines} OCREngine(s)")
-
 
 def process_results():
     global result_queue, job_manager
@@ -957,17 +805,82 @@ def process_results():
                 job_manager.cleanup_old_jobs()
 
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    dispatcher_stop.set()
-    stop_event.set()
-    if dispatcher_thread:
-        dispatcher_thread.join(timeout=5)
-    # Send poison pills to all workers
-    for _ in app.state.workers:
-        page_queue.put(None)
-    for w in app.state.workers:
-        w.join(timeout=5)
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    global page_queue, result_queue, job_manager, dispatcher_thread
+
+    logger.info(f"Starting PP-OCR TensorRT server: {CONFIG['INSTANCE_ID']}")
+    logger.info(f"ONNX Runtime {ort.__version__}, available providers: {ort.get_available_providers()}")
+
+    cache_path = os.getenv("TRT_ENGINE_CACHE_PATH", "/app/trt_cache")
+    os.makedirs(cache_path, exist_ok=True)
+    existing_engines = sum(1 for f in os.listdir(cache_path) if f.endswith(".engine"))
+    logger.info(f"TRT cache ({cache_path}) currently has {existing_engines} engine(s)")
+
+    job_manager = JobManager()
+
+    # Build/warm up engine 0 FIRST so TRT engines are compiled once and cached
+    # before remaining engines load them instantly from disk.
+    num_engines = max(CONFIG["NUM_ENGINES"], 1)
+    logger.info(f"Initializing {num_engines} shared OCREngine(s)...")
+    first_engine = OCREngine(CONFIG)
+    first_engine.warmup()
+
+    engines = [first_engine]
+    for _ in range(1, num_engines):
+        eng = OCREngine(CONFIG)
+        eng.warmup()
+        engines.append(eng)
+
+    page_queue = queue.Queue(maxsize=CONFIG["PAGE_QUEUE_SIZE"])
+    result_queue = queue.Queue()
+    shared_renderer = PDFRenderer(CONFIG["DPI"], max(CONFIG["PDF_CACHE_SIZE"], 100))
+    application.state.renderer = shared_renderer
+
+    workers = []
+    for i in range(CONFIG["NUM_WORKERS"]):
+        engine = engines[i % num_engines]
+        t = threading.Thread(
+            target=page_ocr_worker,
+            args=(i, engine, shared_renderer, page_queue, result_queue, stop_event, CONFIG),
+            daemon=True,
+            name=f"OCRWorker-{i}",
+        )
+        t.start()
+        workers.append(t)
+    application.state.workers = workers
+    application.state.engines = engines
+
+    threading.Thread(target=process_results, daemon=True, name="ResultProcessor").start()
+    dispatcher_thread = threading.Thread(
+        target=dispatcher_loop, args=(shared_renderer,), daemon=True, name="Dispatcher"
+    )
+    dispatcher_thread.start()
+    logger.info(
+        f"Server started with {CONFIG['NUM_WORKERS']} worker threads, "
+        f"{num_engines} OCREngine(s), rec_batch={first_engine.max_rec_batch}, "
+        f"gpu_argmax={first_engine.rec_has_gpu_argmax}"
+    )
+
+    try:
+        yield
+    finally:
+        dispatcher_stop.set()
+        stop_event.set()
+        if dispatcher_thread:
+            dispatcher_thread.join(timeout=5)
+        for _ in application.state.workers:
+            page_queue.put(None)
+        for w in application.state.workers:
+            w.join(timeout=5)
+        shared_renderer.cleanup()
+
+
+app = FastAPI(
+    title=f"PP-OCR TensorRT Server - {CONFIG['INSTANCE_ID']}",
+    version="3.0.0",
+    lifespan=lifespan,
+)
 
 
 @app.post("/process", response_model=OCRResponse)
@@ -980,15 +893,19 @@ async def process_pdfs(request: OCRRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def queue_pdf_pages(job_id, pdf_paths, priority, dpi=None):
+def queue_pdf_pages(job_id, pdf_paths, priority, dpi=None, renderer: Optional[PDFRenderer] = None):
     total_expected = queued = dropped = 0
     for pdf_path in pdf_paths:
         try:
             if not os.path.exists(pdf_path):
                 continue
-            pdf = pdfium.PdfDocument(pdf_path)
-            n = len(pdf)
-            pdf.close()
+            if renderer is not None:
+                n = renderer.get_page_count(pdf_path)
+            else:
+                with _PDFIUM_LOCK:
+                    pdf = pdfium.PdfDocument(pdf_path)
+                    n = len(pdf)
+                    pdf.close()
             total_expected += n
             if n > 30:
                 pages = list(range(25)) + list(range(n - 5, n))
@@ -1009,7 +926,7 @@ def queue_pdf_pages(job_id, pdf_paths, priority, dpi=None):
     logger.info(f"Queued {queued}/{total_expected} pages for job {job_id}")
 
 
-def dispatcher_loop():
+def dispatcher_loop(renderer: Optional[PDFRenderer] = None):
     while not dispatcher_stop.is_set():
         try:
             req = dispatch_queue.get(timeout=1.0)
@@ -1019,10 +936,9 @@ def dispatcher_loop():
             logger.error(f"Dispatcher queue error: {e}", exc_info=True)
             continue
         try:
-            queue_pdf_pages(req.job_id, req.pdf_paths, req.priority, req.dpi)
+            queue_pdf_pages(req.job_id, req.pdf_paths, req.priority, req.dpi, renderer=renderer)
         except Exception as e:
             logger.error(f"Dispatcher error job {req.job_id}: {e}", exc_info=True)
-            # Mark job as failed so it doesn't stay "queued" forever
             try:
                 job_manager.update_job(req.job_id, status="failed",
                                        start_time=time.time(), end_time=time.time())
@@ -1052,40 +968,56 @@ async def get_job_results(job_id: str):
     if job["status"] not in ("completed", "partial", "completed_with_errors"):
         return JSONResponse(content={"status": job["status"], "message": f"Job is {job['status']}"})
     results = await asyncio.to_thread(job_manager.get_job_results, job_id)
+    return JSONResponse(content={
+        "job_id": job_id,
+        "status": "completed",
+        "total_pages": job["total_pages"],
+        "process_time": job["end_time"] - job["start_time"],
+        "results": results,
+    })
 
-    def serialize(obj):
-        if isinstance(obj, dict):
-            return {k: serialize(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [serialize(i) for i in obj]
-        if hasattr(obj, "tolist"):
-            return obj.tolist()
-        if hasattr(obj, "__float__"):
-            return float(obj)
-        return obj
 
-    return JSONResponse(content={"job_id": job_id, "status": "completed",
-        "total_pages": job["total_pages"], "process_time": job["end_time"] - job["start_time"],
-        "results": serialize(results)})
+def _query_gpu_stats() -> List[dict]:
+    """Query GPU stats via nvidia-smi (Python 3.12+ safe, no GPUtil/distutils)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        stats = []
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 5:
+                stats.append({
+                    "name": parts[0],
+                    "load": f"{float(parts[1]):.1f}%",
+                    "memory": f"{float(parts[2]):.1f}/{float(parts[3]):.1f}MB",
+                    "temperature": f"{float(parts[4]):.1f}°C",
+                })
+        return stats or [{"error": "No GPU reported"}]
+    except Exception:
+        return [{"error": "NVML unavailable"}]
 
 
 @app.get("/health")
 async def health_check():
-    try:
-        gpus = GPUtil.getGPUs()
-        gpu_stats = [{"name": g.name, "load": f"{g.load*100:.1f}%",
-                      "memory": f"{g.memoryUsed}/{g.memoryTotal}MB",
-                      "temperature": f"{g.temperature}°C"} for g in gpus]
-    except Exception:
-        gpu_stats = [{"error": "NVML unavailable"}]
+    gpu_stats = await asyncio.to_thread(_query_gpu_stats)
     return JSONResponse(content={
         "status": "healthy", "instance_id": CONFIG["INSTANCE_ID"],
-        "engine": "PP-OCRv4 + TensorRT (direct ONNX Runtime)",
+        "engine": "PP-OCRv5 + TensorRT (direct ONNX Runtime, threaded)",
         "ort_version": ort.__version__,
         "available_providers": ort.get_available_providers(),
         "cpu_percent": psutil.cpu_percent(interval=None),
         "memory_percent": psutil.virtual_memory().percent,
-        "gpu_stats": gpu_stats, "workers": CONFIG["NUM_WORKERS"]})
+        "gpu_stats": gpu_stats,
+        "workers": CONFIG["NUM_WORKERS"],
+        "engines": CONFIG["NUM_ENGINES"],
+    })
 
 
 @app.get("/stats")

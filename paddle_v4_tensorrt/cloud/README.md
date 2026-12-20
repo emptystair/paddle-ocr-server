@@ -1,5 +1,7 @@
 # Cloud Deployment (Threaded Workers)
 
+> **Note (Dec 2026):** The main server (`../server.py`) now uses this same threaded shared-engine architecture plus a fused GPU `TopK(k=1)` recognition head, explicit TensorRT 10.9 dynamic profiles, and width-grouped `REC_BATCH_SIZE=8` — achieving **49.3 pages/sec wall-clock** (**58.7 pages/sec** server-side) at **~3.5–4.0 GiB RAM** and **~2.6–3.1 GiB VRAM** on a single RTX 4090. `cloud/server.py` and `cloud/Dockerfile` remain mirrored for standalone cloud deployments.
+
 Memory-optimized variant of the OCR server using **threaded workers with shared ONNX sessions** instead of multiprocessing. Designed for cloud deployment where memory cost matters.
 
 ## Trade-offs vs Local (Multiprocessing)

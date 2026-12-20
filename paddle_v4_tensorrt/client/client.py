@@ -65,6 +65,8 @@ class PendingJob:
     container_paths: List[str]
     submit_time: float = field(default_factory=time.time)
     not_found_errors: int = 0  # Track consecutive "not found" errors
+    is_fallback: bool = False
+    original_processing_time: Optional[float] = None
 
 
 class PaddleOCRClient:
@@ -392,12 +394,12 @@ class PaddleOCRClient:
                 await self._check_completed_jobs()
 
     async def _wait_for_capacity(self):
-        """Wait until we have capacity for more jobs."""
-        while len(self._pending_jobs) >= self.config.max_concurrent_batches:
+        """Wait until we have capacity for more primary jobs."""
+        while sum(1 for j in self._pending_jobs.values() if not j.is_fallback) >= self.config.max_concurrent_batches:
             if self._shutdown:
                 return
             await self._check_completed_jobs()
-            if len(self._pending_jobs) >= self.config.max_concurrent_batches:
+            if sum(1 for j in self._pending_jobs.values() if not j.is_fallback) >= self.config.max_concurrent_batches:
                 await asyncio.sleep(FAST_POLL_INTERVAL)  # Fast polling
 
     async def _submit_batch(self, documents: List[Dict]):
@@ -478,10 +480,10 @@ class PaddleOCRClient:
                 continue
 
             if job_status in ("completed", "completed_with_errors", "partial"):
-                completed.append(job_id)
+                completed.append((job_id, status_data))
             elif job_status == "failed":
                 logger.error(f"Job {job_id} failed")
-                completed.append(job_id)
+                completed.append((job_id, status_data))
                 self.stats.errors += 1
             elif job_status == "processing":
                 # Detect stuck jobs where all pages are done but status
@@ -494,7 +496,7 @@ class PaddleOCRClient:
                         f"Job {job_id} stuck in 'processing' with all pages done "
                         f"({processed} processed, {dropped} dropped) — treating as completed"
                     )
-                    completed.append(job_id)
+                    completed.append((job_id, status_data))
 
         # Remove abandoned jobs (re-queue their documents for next run)
         for job_id in abandoned:
@@ -504,10 +506,10 @@ class PaddleOCRClient:
                 logger.info(f"Abandoned job {job_id} with {len(pending.documents)} documents")
 
         # Process completed jobs (can also parallelize if needed)
-        for job_id in completed:
-            await self._process_completed_job(job_id)
+        for job_id, status_data in completed:
+            await self._process_completed_job(job_id, status_data)
 
-    async def _process_completed_job(self, job_id: str):
+    async def _process_completed_job(self, job_id: str, status_data: Optional[Dict] = None):
         """Process a completed job and save results.
 
         After building OCR results, detects zero-text documents and
@@ -518,29 +520,37 @@ class PaddleOCRClient:
             return
 
         try:
-            # Check for missing pages before fetching results
-            try:
-                status = await self.job_submitter.get_status(job_id)
-                missing_pages = status.get("missing_pages", {})
-                if missing_pages:
-                    total_missing = sum(len(p) for p in missing_pages.values())
-                    logger.warning(
-                        f"Job {job_id}: {total_missing} missing pages across "
-                        f"{len(missing_pages)} documents"
-                    )
-                    for pdf_path, pages in missing_pages.items():
-                        logger.debug(f"  Missing pages in {pdf_path}: {pages}")
-            except Exception:
-                pass
+            # Check for missing pages from status already fetched above
+            status = status_data or {}
+            missing_pages = status.get("missing_pages", {})
+            if missing_pages:
+                total_missing = sum(len(p) for p in missing_pages.values())
+                logger.warning(
+                    f"Job {job_id}: {total_missing} missing pages across "
+                    f"{len(missing_pages)} documents"
+                )
+                for pdf_path, pages in missing_pages.items():
+                    logger.debug(f"  Missing pages in {pdf_path}: {pages}")
 
             # Get results
             job_results = await self.job_submitter.get_results(job_id)
-            processing_time = time.time() - pending.submit_time
+            processing_time = (
+                pending.original_processing_time
+                if pending.is_fallback and pending.original_processing_time is not None
+                else time.time() - pending.submit_time
+            )
+
+            results_dict = job_results.get("results", {})
+
+            if pending.is_fallback:
+                await self._handle_fallback_completion(
+                    pending, job_id, job_results, results_dict, processing_time
+                )
+                return
 
             # Build OCR results for each document
             ocr_results = []
             fallback_docs = []  # (doc, container_path) pairs with zero text
-            results_dict = job_results.get("results", {})
 
             for doc, container_path in zip(pending.documents, pending.container_paths):
                 # Find this document's results in the job
@@ -563,18 +573,15 @@ class PaddleOCRClient:
                         ocr_results.append(ocr_result)
                         self.stats.pages_processed += single_doc_results["total_pages"]
 
-            # Fallback: resubmit zero-text docs at higher DPI
-            if fallback_docs:
-                self.stats.fallback_attempted += len(fallback_docs)
-                fallback_results = await self._run_fallback(
-                    fallback_docs, processing_time
-                )
-                ocr_results.extend(fallback_results)
-
-            # Queue for background save (non-blocking)
+            # Queue non-empty results immediately for background save
             if ocr_results:
                 await self._db_save_queue.put(ocr_results)
                 self.stats.documents_processed += len(ocr_results)
+
+            # Submit zero-text fallback asynchronously so main pipeline never stalls
+            if fallback_docs:
+                self.stats.fallback_attempted += len(fallback_docs)
+                await self._submit_fallback_async(fallback_docs, processing_time)
 
             self.stats.batches_completed += 1
 
@@ -582,43 +589,48 @@ class PaddleOCRClient:
             logger.error(f"Error processing job {job_id}: {e}")
             self.stats.errors += 1
 
-    async def _run_fallback(
+    async def _submit_fallback_async(
         self,
         fallback_docs: List[tuple],
         original_processing_time: float,
-    ) -> List[Dict]:
-        """Resubmit zero-text documents at higher DPI and return OCR results.
-
-        Args:
-            fallback_docs: List of (doc, container_path) tuples
-            original_processing_time: Time from original submission
-
-        Returns:
-            List of OCR result dicts (with fallback metadata)
-        """
+    ) -> None:
+        """Submit zero-text documents at higher DPI without blocking the main loop."""
         fallback_dpi = self.config.fallback_dpi
+        docs = [doc for doc, _ in fallback_docs]
         container_paths = [cp for _, cp in fallback_docs]
 
         logger.info(
-            f"Fallback: resubmitting {len(fallback_docs)} zero-text docs at {fallback_dpi} DPI"
+            f"Fallback: queuing {len(fallback_docs)} zero-text docs at {fallback_dpi} DPI (non-blocking)"
         )
 
         try:
             fb_job_id = await self.job_submitter.submit_batch(
                 container_paths, dpi=fallback_dpi
             )
-            fb_results = await self.job_submitter.wait_for_completion(
-                fb_job_id, poll_interval=FAST_POLL_INTERVAL
+            self._pending_jobs[fb_job_id] = PendingJob(
+                job_id=fb_job_id,
+                documents=docs,
+                container_paths=container_paths,
+                is_fallback=True,
+                original_processing_time=original_processing_time,
             )
         except Exception as e:
             logger.error(f"Fallback submission failed: {e}")
             self.stats.errors += 1
-            return []
 
-        fb_results_dict = fb_results.get("results", {})
+    async def _handle_fallback_completion(
+        self,
+        pending: PendingJob,
+        fb_job_id: str,
+        fb_results: Dict,
+        fb_results_dict: Dict,
+        original_processing_time: float,
+    ) -> None:
+        """Process a completed non-blocking fallback job and queue recovered docs."""
+        fallback_dpi = self.config.fallback_dpi
         recovered = []
 
-        for doc, container_path in fallback_docs:
+        for doc, container_path in zip(pending.documents, pending.container_paths):
             doc_results = self._extract_doc_results(
                 fb_results_dict, container_path, doc.get("id")
             )
@@ -653,7 +665,7 @@ class PaddleOCRClient:
         self.stats.fallback_recovered += len(non_empty)
 
         if dropped:
-            dropped_lookup = {doc["id"]: doc for doc, _ in fallback_docs}
+            dropped_lookup = {doc["id"]: doc for doc in pending.documents}
             dropped_ids = set(r.get("document_id") for r in recovered) - set(r.get("document_id") for r in non_empty)
             for did in dropped_ids:
                 doc = dropped_lookup.get(did, {})
@@ -667,10 +679,12 @@ class PaddleOCRClient:
             )
 
         logger.info(
-            f"Fallback: {len(non_empty)}/{len(fallback_docs)} docs recovered at {fallback_dpi} DPI"
+            f"Fallback: {len(non_empty)}/{len(pending.documents)} docs recovered at {fallback_dpi} DPI"
         )
 
-        return non_empty
+        if non_empty:
+            await self._db_save_queue.put(non_empty)
+            self.stats.documents_processed += len(non_empty)
 
     def _extract_doc_results(
         self,

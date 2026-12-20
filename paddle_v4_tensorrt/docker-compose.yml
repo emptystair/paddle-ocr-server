@@ -12,12 +12,12 @@ services:
     environment:
       - CUDA_VISIBLE_DEVICES=0
       - NUM_WORKERS=8
+      - NUM_ENGINES=2
       - DPI=100
-      - BUFFER_POOL_SIZE=50
       - INSTANCE_ID=v5_tensorrt
-      - REC_BATCH_SIZE=1
+      - REC_BATCH_SIZE=8
       - DET_MODEL_PATH=/app/models/PP-OCRv5/ch_PP-OCRv5_mobile_det.onnx
-      - REC_MODEL_PATH=/app/models/PP-OCRv5/ch_PP-OCRv5_mobile_rec.onnx
+      - REC_MODEL_PATH=/app/models/PP-OCRv5/ch_PP-OCRv5_mobile_rec_argmax.onnx
       - REC_KEYS_PATH=/app/models/PP-OCRv5/ppocr_keys_v5.txt
     deploy:
       resources:
@@ -26,9 +26,8 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    shm_size: 4gb
     restart: unless-stopped
 
 volumes:
   trt_cache:
-    name: paddle_v4_trt_cache
+    name: paddle_v5_trt_cache_trt10

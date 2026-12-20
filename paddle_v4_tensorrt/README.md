@@ -24,10 +24,10 @@ The orientation classifier is **disabled** — it's unreliable at DPI=100 on thi
 
 ### Server Internals
 
-- **Multiprocess workers**: N worker processes each run independent ONNX sessions on the GPU. Pages are distributed via a shared queue.
-- **Shared memory buffer pool**: Pre-allocated fixed-size buffers (~18MB each) enable zero-copy page image transfer between processes.
-- **TensorRT engine caching**: Detection and recognition models are compiled into optimized TRT engines at startup for a fixed set of input shapes (20 detection shapes, 25 recognition widths). Engines are cached in a Docker volume — first startup takes ~2 hours, subsequent restarts take seconds.
-- **Width-quantized recognition**: Crop widths are rounded to the nearest 128px step (128–3200px range), limiting TRT to 25 engine variants instead of one per unique width.
+- **Threaded shared-engine workers**: `NUM_WORKERS` (default `8`) worker threads share `NUM_ENGINES` (default `2`) thread-safe `OCREngine` instances — cutting idle RAM from ~21 GiB to ~3.5 GiB and VRAM from ~9.2 GiB to ~2.6 GiB while scaling to ~49 pages/sec wall-clock (~59 pages/sec server-side).
+- **Serialized PDFium LRU renderer**: A shared LRU `PDFRenderer` serializes `pypdfium2` calls behind a lock (required for `libpdfium` thread safety) and avoids re-opening each PDF across dispatcher and worker threads.
+- **Explicit TensorRT dynamic profiles**: `DET` (`64×64` → `1408×832` opt → `1920×1920`) and `REC` (`1×3×48×64` → `4×3×48×512` opt → `16×3×48×3200`) compile into 2 cached dynamic-shape TRT 10 engines (~6 min cold build once, <1s warm restart) with zero aspect-ratio shape snapping.
+- **Fused GPU `TopK(k=1)` recognition head + width-grouped batching**: `ch_PP-OCRv5_mobile_rec_argmax.onnx` (generated via `build_rec_argmax_model.py`) computes argmax + max probability directly on the GPU, shrinking per-crop D2H transfer from 3.4–28 MB to ~1–5 KB and enabling `REC_BATCH_SIZE=8` width-grouped batching with 100% parity to `batch=1`.
 
 ## Quality
 
@@ -44,29 +44,39 @@ See [FINDINGS.md](FINDINGS.md) for the full tuning journey and parameter experim
 
 ## Throughput
 
-At DPI=100 with 10 workers on a single NVIDIA GPU:
+At DPI=100 with 8 worker threads, 2 shared engines, `REC_BATCH_SIZE=8`, and the fused GPU `TopK(k=1)` recognition head on a single RTX 4090 (CUDA 12.6 / TensorRT 10.9 / ONNX Runtime 1.23.2):
 
-- **13–16 pages/sec** sustained
-- **88–98% GPU utilization** (GPU is the sole bottleneck)
-- **~38% CPU utilization** (rendering is fast at ~0.02s/page)
+- **49.3 pages/sec** wall-clock (**58.7 pages/sec** server-side) on 100 Wake/Durham/Orange PDFs (800 pages)
+- **2.6 GiB idle / 3.1 GiB peak VRAM** (coexists cleanly with a 17 GiB local LLM on the same 24 GiB 4090)
+- **3.5 GiB idle / 4.0 GiB peak host RAM** (down from 20.7–22.6 GiB under the old 8-process server)
 
-| Workers | GPU Memory | Pages/sec |
-|---------|-----------|-----------|
-| 1 | 13.9 GB | 2.7 |
-| 4 | 16.6 GB | ~10 |
-| 8 | 20.9 GB | ~13 |
-| 10 | 23.2 GB | 13–16 |
+| Config | Host RAM (peak) | GPU VRAM (peak) | Wall Pages/sec |
+|--------|-----------------|-----------------|----------------|
+| Legacy 8-process (TRT 8.6, raw logits) | 22.6 GiB | 9.7 GiB | 10.2 |
+| Threaded + GPU TopK + batch=8 (TRT 8.6) | 2.7 GiB | 2.6 GiB | 44.3 |
+| **Threaded + GPU TopK + batch=8 (TRT 10.9)** | **4.0 GiB** | **3.1 GiB** | **49.3** |
 
 ## Quick Start
 
 ### Start the server
 
+First, if `models/PP-OCRv5/ch_PP-OCRv5_mobile_rec_argmax.onnx` isn't present yet (`.onnx` files are gitignored), generate it from the base v5 recognition model:
+
 ```bash
-cd paddle_v4_tensorrt
-docker compose up -d
+python3 paddle_v4_tensorrt/build_rec_argmax_model.py \
+  paddle_v4_tensorrt/models/PP-OCRv5/ch_PP-OCRv5_mobile_rec.onnx \
+  paddle_v4_tensorrt/models/PP-OCRv5/ch_PP-OCRv5_mobile_rec_argmax.onnx \
+  --mode topk
 ```
 
-This builds the image (if needed) and starts the server on port **8003**. PDF files are mounted read-only from `/mnt/models/wake-county-pdfs`.
+Then build and start the server:
+
+```bash
+cd paddle_v4_tensorrt
+docker compose up -d --build
+```
+
+This builds the image (if needed) and starts the server on port **8003**. PDF files are mounted read-only from the shared roots `/mnt/models` and `/mnt/storage`. First startup compiles the 2 dynamic TensorRT engines into `paddle_v5_trt_cache_trt10` (~6 min); subsequent restarts take <1s.
 
 To use PP-OCRv4 models instead of v5:
 
@@ -178,7 +188,7 @@ python3 -m paddle_v4_tensorrt.client.main [OPTIONS]
 ### Client Features
 
 - **Streaming pipeline**: Producer fetches documents via keyset pagination (500 per chunk), consumer assembles and submits batches. Bounded buffer provides automatic backpressure.
-- **Zero-text fallback**: Documents that return no text at DPI=100 are automatically resubmitted at DPI=300.
+- **Zero-text fallback**: Documents that return no text at DPI=100 are automatically resubmitted non-blocking at DPI=300 without stalling the main submission loop.
 - **Non-blocking DB writes**: Results are queued to a background worker so database saves don't stall job polling.
 - **Circuit breaker**: Database pool opens the circuit after 5 consecutive failures and attempts recovery after 60 seconds.
 
@@ -188,19 +198,22 @@ python3 -m paddle_v4_tensorrt.client.main [OPTIONS]
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `NUM_WORKERS` | 4 | Worker processes (optimal: 8–10 for single GPU) |
+| `NUM_WORKERS` | 8 | Worker threads |
+| `NUM_ENGINES` | 2 | Shared `OCREngine` instances |
 | `DPI` | 100 | PDF rendering resolution |
-| `BUFFER_POOL_SIZE` | 50 | Shared memory buffer count |
-| `INSTANCE_ID` | `v4_tensorrt` | Server identifier |
-| `REC_BATCH_SIZE` | 1 | Recognition batch size (1 is best for accuracy) |
+| `INSTANCE_ID` | `v5_tensorrt` | Server identifier |
+| `REC_BATCH_SIZE` | 8 | Width-grouped recognition batch size |
+| `REC_WIDTH_STEP` | 128 | Recognition width quantization step (px) |
 | `DET_DB_THRESH` | 0.3 | Detection binarization threshold |
 | `DET_DB_BOX_THRESH` | 0.5 | Minimum detection box confidence |
 | `DET_DB_UNCLIP_RATIO` | 1.6 | Text region expansion factor |
 | `DET_LIMIT_SIDE_LEN` | 1920 | Max detection input dimension |
 | `TEXT_SCORE` | 0.3 | Minimum recognition confidence |
-| `DET_MODEL_PATH` | (v4 det ONNX) | Detection model path |
-| `REC_MODEL_PATH` | (v4 rec ONNX) | Recognition model path |
-| `REC_KEYS_PATH` | (v1 keys) | Character dictionary path |
+| `DET_MODEL_PATH` | (v5 mobile det ONNX) | Detection model path |
+| `REC_MODEL_PATH` | (v5 mobile rec TopK ONNX) | Recognition model path (supports both fused 2-output TopK/ArgMax and legacy 3D logits) |
+| `REC_KEYS_PATH` | (v5 keys) | Character dictionary path |
+| `DET_TRT_MIN_SHAPE` / `OPT` / `MAX` | `64×64` / `1408×832` / `1920×1920` | Explicit TensorRT dynamic profile for detection |
+| `REC_TRT_MIN_SHAPE` / `OPT` / `MAX` | `1×3×48×64` / `4×3×48×512` / `16×3×48×3200` | Explicit TensorRT dynamic profile for recognition |
 | `TRT_ENGINE_CACHE_PATH` | `/app/trt_cache` | TensorRT engine cache directory |
 
 ### Client Environment Variables
@@ -210,18 +223,20 @@ python3 -m paddle_v4_tensorrt.client.main [OPTIONS]
 | `OCR_SERVER_URL` | `http://localhost:8003` | Server URL |
 | `DATABASE_PASSWORD` | — | Supabase database password |
 | `DB_MAX_CONNECTIONS` | 6 | Connection pool size |
-| `HOST_PDF_PATH` | `/mnt/models/wake-county-pdfs` | PDF directory on host |
-| `CONTAINER_PDF_PATH` | `/data` | PDF mount point inside container |
+| `HOST_PDF_PATH` | `/mnt/models` | Primary PDF root on host |
+| `CONTAINER_PDF_PATH` | `/mnt/models` | Primary PDF root inside container |
+| `FALLBACK_PDF_PATH` | `/mnt/storage` | Secondary PDF root on host |
+| `CONTAINER_FALLBACK_PDF_PATH` | `/mnt/storage` | Secondary PDF root inside container |
 | `BATCH_SIZE` | 16 | Documents per submission batch |
 | `MAX_CONCURRENT_BATCHES` | 4 | Parallel batch limit |
 | `FALLBACK_DPI` | 300 | DPI for zero-text retry |
 
 ## Stack
 
-- **Runtime**: NVIDIA CUDA 11.8, cuDNN 8, TensorRT 8.6
-- **Inference**: ONNX Runtime 1.17.0 (TensorRT EP, FP16)
-- **Models**: PP-OCRv5 mobile (det + rec) or PP-OCRv4 (det + rec + cls)
-- **PDF rendering**: pypdfium2
+- **Runtime**: NVIDIA CUDA 12.6, cuDNN 9, TensorRT 10.9 (Ubuntu 24.04, Python 3.12)
+- **Inference**: ONNX Runtime 1.23.2 (`TensorrtExecutionProvider`, FP16)
+- **Models**: PP-OCRv5 mobile det + PP-OCRv5 mobile rec with fused GPU `TopK(k=1)` head (or PP-OCRv4)
+- **PDF rendering**: `pypdfium2==5.15.2` (pinned, lock-serialized shared LRU cache)
 - **Server**: FastAPI + uvicorn
 - **Client**: asyncio + aiohttp + asyncpg
 - **Database**: PostgreSQL (Supabase)
@@ -230,25 +245,26 @@ python3 -m paddle_v4_tensorrt.client.main [OPTIONS]
 
 ```
 paddle_v4_tensorrt/
-├── server.py                  # FastAPI OCR server with multiprocess workers
-├── Dockerfile                 # CUDA 11.8 + TensorRT 8.6 image
+├── server.py                  # FastAPI OCR server (threaded shared-engine + GPU TopK)
+├── build_rec_argmax_model.py  # Appends fused GPU TopK(k=1)/ArgMax head to rec ONNX model
+├── Dockerfile                 # CUDA 12.6 + cuDNN 9 + TensorRT 10.9 + ORT 1.23.2 image
 ├── docker-compose.yml         # PP-OCRv5 models, port 8003
 ├── docker-compose.v4.yml      # PP-OCRv4 models, port 8004
 ├── FINDINGS.md                # Optimization results and tuning history
 ├── models/
 │   ├── PP-OCRv4/              # v4 det, rec, cls ONNX models + keys
-│   └── PP-OCRv5/              # v5 mobile det, rec ONNX models + keys
+│   └── PP-OCRv5/              # v5 mobile det, rec, rec_argmax ONNX models + keys
 ├── client/
 │   ├── main.py                # CLI entry point
-│   ├── client.py              # Main orchestrator (producer-consumer pipeline)
+│   ├── client.py              # Main orchestrator (producer-consumer + non-blocking fallback)
 │   ├── config.py              # Configuration from env/CLI args
 │   ├── database.py            # Async PostgreSQL pool + document operations
 │   ├── job_submitter.py       # HTTP client for server API
 │   ├── path_builder.py        # PDF path resolution and validation
 │   └── result_processor.py    # OCR result extraction and formatting
 ├── cloud/
-│   ├── server.py              # Threaded server variant (low memory, cloud)
-│   ├── Dockerfile             # Cloud Dockerfile (copies cloud/server.py)
+│   ├── server.py              # Cloud server mirror (same threaded shared-engine code)
+│   ├── Dockerfile             # Cloud Dockerfile
 │   ├── docker-compose.yml     # Cloud PP-OCRv5 config
 │   ├── docker-compose.v4.yml  # Cloud PP-OCRv4 config
 │   └── README.md              # Cloud deployment docs
