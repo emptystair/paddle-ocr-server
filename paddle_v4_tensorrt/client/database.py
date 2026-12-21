@@ -158,6 +158,7 @@ class OCRDatabasePool:
                               FROM counties
                               WHERE lower(slug) = lower($3::text)
                                  OR lower(code) = lower($3::text)
+                                 OR lower(replace(code, 'NC-', '')) = lower($3::text)
                                  OR lower(name) = lower($3::text)
                               LIMIT 1
                           )
@@ -279,6 +280,7 @@ class DocumentOperations:
                 f"SELECT id FROM counties "
                 f"WHERE lower(slug) = lower(${param_idx}::text) "
                 f"OR lower(code) = lower(${param_idx}::text) "
+                f"OR lower(replace(code, 'NC-', '')) = lower(${param_idx}::text) "
                 f"OR lower(name) = lower(${param_idx}::text) "
                 f"LIMIT 1)"
             )
@@ -352,6 +354,7 @@ class DocumentOperations:
                 f"SELECT id FROM counties "
                 f"WHERE lower(slug) = lower(${param_idx}::text) "
                 f"OR lower(code) = lower(${param_idx}::text) "
+                f"OR lower(replace(code, 'NC-', '')) = lower(${param_idx}::text) "
                 f"OR lower(name) = lower(${param_idx}::text) "
                 f"LIMIT 1)"
             )
@@ -476,6 +479,7 @@ class DocumentOperations:
         uploaded_after: Optional[str] = None,
         uploaded_before: Optional[str] = None,
         reprocess_before: Optional[str] = None,
+        source_ids: Optional[List[str]] = None,
     ) -> int:
         """Get count of documents matching criteria.
 
@@ -484,7 +488,8 @@ class DocumentOperations:
         of rows. Falls back to exact count when filters are present.
         """
         has_filters = any([start_date, end_date, county, included_types,
-                          uploaded_after, uploaded_before, reprocess_before])
+                          uploaded_after, uploaded_before, reprocess_before,
+                          source_ids])
 
         # Fast path: approximate count from pg_class stats (~0.1s vs ~25s)
         if mode == "new" and not has_filters:
@@ -498,7 +503,7 @@ class DocumentOperations:
 
         # Exact count when filters are applied
         source_table = (
-            "documents" if (uploaded_after or uploaded_before)
+            "documents" if (uploaded_after or uploaded_before or source_ids)
             else await self._document_source_table(start_date, end_date, county)
         )
         excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
@@ -519,10 +524,13 @@ class DocumentOperations:
                 "SELECT id FROM counties "
                 "WHERE lower(slug) = lower(${idx}::text) "
                 "OR lower(code) = lower(${idx}::text) "
+                "OR lower(replace(code, 'NC-', '')) = lower(${idx}::text) "
                 "OR lower(name) = lower(${idx}::text) "
                 "LIMIT 1)",
                 county,
             )
+        if source_ids:
+            f.add("d.source_document_id = ANY(${idx}::text[])", source_ids)
         if uploaded_after:
             f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
@@ -530,7 +538,8 @@ class DocumentOperations:
 
         if mode == "new":
             f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
-            f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
+            if not source_ids:
+                f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
 
             query = f"""
                 SELECT COUNT(*) FROM {source_table} d
@@ -576,6 +585,7 @@ class DocumentOperations:
         uploaded_after: Optional[str] = None,
         uploaded_before: Optional[str] = None,
         reprocess_before: Optional[str] = None,
+        source_ids: Optional[List[str]] = None,
         cursor_recorded_at: Optional[Any] = None,
         cursor_id: Optional[Any] = None,
     ) -> Tuple[List[Dict], Optional[Any], Optional[Any]]:
@@ -613,13 +623,14 @@ class DocumentOperations:
                 uploaded_after=uploaded_after,
                 uploaded_before=uploaded_before,
                 reprocess_before=reprocess_before,
+                source_ids=source_ids,
                 cursor_recorded_at=cursor_recorded_at,
                 cursor_id=cursor_id,
             )
 
         # "new" mode: single query with NOT EXISTS
         source_table = (
-            "documents" if (uploaded_after or uploaded_before)
+            "documents" if (uploaded_after or uploaded_before or source_ids)
             else await self._document_source_table(start_date, end_date, county)
         )
         excluded = excluded_types or ["UNUSED FILE NUMBER", "BLANK"]
@@ -639,10 +650,13 @@ class DocumentOperations:
                 "SELECT id FROM counties "
                 "WHERE lower(slug) = lower(${idx}::text) "
                 "OR lower(code) = lower(${idx}::text) "
+                "OR lower(replace(code, 'NC-', '')) = lower(${idx}::text) "
                 "OR lower(name) = lower(${idx}::text) "
                 "LIMIT 1)",
                 county,
             )
+        if source_ids:
+            f.add("d.source_document_id = ANY(${idx}::text[])", source_ids)
         if uploaded_after:
             f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:
@@ -655,7 +669,8 @@ class DocumentOperations:
             )
 
         f.add_raw("NOT EXISTS (SELECT 1 FROM ocr_results o WHERE o.document_id = d.id)")
-        f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
+        if not source_ids:
+            f.add_raw("COALESCE(d.extra_data->>'ocr_skip', 'false') <> 'true'")
 
         limit_idx = f.next_idx
         all_params = f.params + [chunk_size]
@@ -698,6 +713,7 @@ class DocumentOperations:
         uploaded_after: Optional[str] = None,
         uploaded_before: Optional[str] = None,
         reprocess_before: Optional[str] = None,
+        source_ids: Optional[List[str]] = None,
         cursor_recorded_at: Optional[Any] = None,
         cursor_id: Optional[Any] = None,
     ) -> Tuple[List[Dict], Optional[Any], Optional[Any]]:
@@ -720,6 +736,25 @@ class DocumentOperations:
         # When included_types is set, JOIN with _dot_ids (or similar
         # materialized type table) to pre-filter locally.
         local_f = QueryFilter()
+        if source_ids:
+            # Resolve the small explicit allowlist before paginating local OCR
+            # rows. Applying source_ids only in Step 2 can repeatedly select an
+            # unrelated oldest chunk in Step 1, yielding zero target documents.
+            source_rows = await self.pool.fetch(
+                """
+                SELECT id
+                FROM documents
+                WHERE source_document_id = ANY($1::text[])
+                """,
+                source_ids,
+            )
+            source_document_ids = [row["id"] for row in source_rows]
+            if not source_document_ids:
+                return [], None, None
+            local_f.add(
+                "o.document_id = ANY(${idx}::uuid[])",
+                source_document_ids,
+            )
         if reprocess_before:
             local_f.add("o.updated_at < ${idx}::timestamp", reprocess_before)
 
@@ -740,7 +775,11 @@ class DocumentOperations:
             if self._has_type_table:
                 logger.info("Using materialized _dot_ids table for type filtering")
 
-        if included_types and getattr(self, '_has_type_table', False):
+        # An explicit source allowlist is already resolved to exact document
+        # UUIDs above. Do not intersect it with _dot_ids: that helper table can
+        # lag newly fetched/reclassified documents and silently drop requested
+        # reprocess targets. Step 2 still enforces included_types.
+        if included_types and not source_ids and getattr(self, '_has_type_table', False):
             type_join = "JOIN _dot_ids t ON t.id = o.document_id"
 
         limit_idx = local_f.next_idx
@@ -780,10 +819,13 @@ class DocumentOperations:
                 "SELECT id FROM counties "
                 "WHERE lower(slug) = lower(${idx}::text) "
                 "OR lower(code) = lower(${idx}::text) "
+                "OR lower(replace(code, 'NC-', '')) = lower(${idx}::text) "
                 "OR lower(name) = lower(${idx}::text) "
                 "LIMIT 1)",
                 county,
             )
+        if source_ids:
+            doc_f.add("d.source_document_id = ANY(${idx}::text[])", source_ids)
         if uploaded_after:
             doc_f.add("d.created_at >= ${idx}::timestamptz", uploaded_after)
         if uploaded_before:

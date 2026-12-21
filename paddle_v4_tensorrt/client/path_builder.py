@@ -1,26 +1,143 @@
 """
 PDF path construction and resolution.
 
-Builds file paths from database records and handles alternative naming conventions.
-Adapted from rapid_paddle/docker/production_adapter.py and file_path_helper.py
+Preferred contract:
+- pdf_url: remote source URL
+- pdf_storage_key: logical storage namespace (e.g. nc/wake)
+- pdf_rel_path: relative path under that namespace
+
+Backward compatibility:
+- Wake legacy rows still reconstruct local paths from remote pdf_url + recorded_at.
+- Transitional rows that stored an absolute local path in pdf_url still resolve.
 """
 
 import os
 import re
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+REMOTE_STORAGE_KEY_HINTS = {
+    "rodrecords.wake.gov": "nc/wake",
+    "rodweb.dconc.gov": "nc/durham",
+}
+
+LEGACY_STORAGE_ALIASES = {
+    "nc/wake": ["wake-county-pdfs"],
+    "nc/durham": ["durham-county-pdfs"],
+}
+
+LOCAL_STORAGE_ROOTS = ("/mnt/models", "/mnt/storage")
+
+
+def _dedupe(values):
+    seen = set()
+    out = []
+    for value in values:
+        if value and value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
+
+
+def _normalize_rel_path(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    normalized = path.replace("\\", "/").strip("/")
+    return normalized or None
+
+
+def _is_absolute_local_path(path: Optional[str]) -> bool:
+    return bool(path and path.startswith("/mnt/"))
+
+
+def _storage_key_from_legacy_dir(dirname: str) -> Optional[str]:
+    if dirname in ("wake-county-pdfs", "durham-county-pdfs"):
+        return dirname.replace("-county-pdfs", "")
+    return None
+
+
+def _storage_key_from_segment(dirname: str) -> Optional[str]:
+    county = _storage_key_from_legacy_dir(dirname)
+    if county:
+        return f"nc/{county}"
+    return None
+
+
+def extract_local_storage_info(pdf_url: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Extract (storage_key, rel_path) from an absolute local PDF path."""
+    if not _is_absolute_local_path(pdf_url):
+        return None, None
+
+    path = os.path.normpath(pdf_url)
+    for root in LOCAL_STORAGE_ROOTS:
+        prefix = root.rstrip("/") + "/"
+        if not path.startswith(prefix):
+            continue
+
+        remainder = path[len(prefix):]
+        parts = remainder.split(os.sep)
+        if len(parts) >= 3 and len(parts[0]) == 2:
+            storage_key = f"{parts[0]}/{parts[1]}"
+            rel_path = "/".join(parts[2:])
+            return storage_key, _normalize_rel_path(rel_path)
+
+        if len(parts) >= 2:
+            storage_key = _storage_key_from_segment(parts[0])
+            rel_path = "/".join(parts[1:])
+            return storage_key, _normalize_rel_path(rel_path)
+
+    return None, None
+
+
+def storage_key_aliases(storage_key: Optional[str]) -> list[str]:
+    """Return candidate directory aliases for a logical storage key."""
+    if not storage_key:
+        return []
+
+    normalized = storage_key.strip("/")
+    aliases = [normalized]
+    aliases.extend(LEGACY_STORAGE_ALIASES.get(normalized, []))
+
+    match = re.fullmatch(r"([a-z]{2})/([a-z0-9_-]+)", normalized)
+    if match:
+        aliases.append(f"{match.group(2)}-county-pdfs")
+
+    return _dedupe(aliases)
+
+
+def infer_storage_key(document: Dict) -> Optional[str]:
+    """Infer storage key from explicit metadata, local path, or remote URL."""
+    explicit = document.get("pdf_storage_key")
+    if explicit:
+        return explicit.strip("/")
+
+    local_storage_key, _ = extract_local_storage_info(document.get("pdf_url"))
+    if local_storage_key:
+        return local_storage_key
+
+    pdf_url = document.get("pdf_url")
+    if pdf_url and not _is_absolute_local_path(pdf_url):
+        try:
+            hostname = urlparse(pdf_url).hostname or ""
+        except Exception:
+            hostname = ""
+        if hostname in REMOTE_STORAGE_KEY_HINTS:
+            return REMOTE_STORAGE_KEY_HINTS[hostname]
+
+    return None
 
 
 def extract_doc_info_from_url(pdf_url: Optional[str]) -> Tuple[str, str]:
     """
-    Extract document ID and PDF name from URL.
+    Extract document ID and PDF name from a remote URL.
 
     Example URLs:
-    - New format: https://rodrecords.wake.gov/web/document-image-pdf/DOC742S1053//019957-01985-1.pdf
-    - Old format: ...Type=DOC/DOCC110901178/017744-02346-1.pdf
+    - https://rodrecords.wake.gov/web/document-image-pdf/DOC742S1053//019957-01985-1.pdf
+    - https://rodweb.dconc.gov/web/document-image-pdf/DOC264S131//202600261-1.pdf?index=1
 
     Returns: (doc_id, pdf_name)
     """
@@ -28,27 +145,27 @@ def extract_doc_info_from_url(pdf_url: Optional[str]) -> Tuple[str, str]:
         return "unknown", "document"
 
     # New URL format: /document-image-pdf/{doc_id}//{filename}.pdf
-    match = re.search(r'/document-image-pdf/([^/]+)//([^/]+)\.pdf', pdf_url)
+    match = re.search(r"/document-image-pdf/([^/]+)//([^/]+)\.pdf", pdf_url)
     if match:
         return match.group(1), match.group(2)
 
     # Old URL format with Type parameter: Type=DOC/DOCC{id}/{filename}.pdf
-    match = re.search(r'Type=DOC/(DOCC\d+)/([^/]+)\.pdf', pdf_url)
+    match = re.search(r"Type=DOC/(DOCC\d+)/([^/]+)\.pdf", pdf_url)
     if match:
         return match.group(1), match.group(2)
 
     # Alternative: Look for DOCC pattern in path
-    match = re.search(r'/(DOCC\d+)/([^/]+)\.pdf', pdf_url)
+    match = re.search(r"/(DOCC\d+)/([^/]+)\.pdf", pdf_url)
     if match:
         return match.group(1), match.group(2)
 
     # Another pattern: /DOC{id}/{filename}.pdf
-    match = re.search(r'/(DOC[^/]+)/([^/]+)\.pdf', pdf_url)
+    match = re.search(r"/(DOC[^/]+)/([^/]+)\.pdf", pdf_url)
     if match:
         return match.group(1), match.group(2)
 
     # Fallback - extract just the filename
-    match = re.search(r'/([^/]+)\.pdf', pdf_url)
+    match = re.search(r"/([^/]+)\.pdf", pdf_url)
     if match:
         return "DOC", match.group(1)
 
@@ -57,39 +174,45 @@ def extract_doc_info_from_url(pdf_url: Optional[str]) -> Tuple[str, str]:
 
 def construct_file_path(document: Dict) -> str:
     """
-    Construct the relative file path from document record.
+    Construct the relative file path for a document.
 
-    Args:
-        document: Dict with 'pdf_url' and 'recorded_at' fields
+    Preferred:
+    - return pdf_rel_path when present
 
-    Returns:
-        Relative path like: 2020/02/12/DOCC110901178_017744-02346-1.pdf
+    Fallbacks:
+    - extract rel path from an absolute local pdf_url
+    - reconstruct from remote pdf_url + recorded_at
     """
-    pdf_url = document.get('pdf_url', '')
-    recorded_at = document.get('recorded_at')
+    pdf_rel_path = _normalize_rel_path(document.get("pdf_rel_path"))
+    if pdf_rel_path:
+        return pdf_rel_path
 
-    # Extract doc ID and PDF name from URL
+    _, local_rel_path = extract_local_storage_info(document.get("pdf_url"))
+    if local_rel_path:
+        return local_rel_path
+
+    pdf_url = document.get("pdf_url", "")
+    recorded_at = document.get("recorded_at")
+
     doc_id, pdf_name = extract_doc_info_from_url(pdf_url)
-
-    # Construct filename
     filename = f"{doc_id}_{pdf_name}.pdf"
 
-    # Parse date for directory structure
     if recorded_at:
         try:
-            # Handle both string and datetime objects
             if isinstance(recorded_at, str):
-                dt = datetime.fromisoformat(recorded_at.replace('Z', '+00:00'))
+                dt = datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
             else:
                 dt = recorded_at
-
-            # Create date-based path: YYYY/MM/DD/filename
+            # County storage paths use the recorder/UTC calendar date. Local
+            # database sessions can return midnight UTC as the prior evening,
+            # which otherwise makes historical Durham files undiscoverable.
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
             date_path = f"{dt.year:04d}/{dt.month:02d}/{dt.day:02d}"
             return f"{date_path}/{filename}"
         except (ValueError, AttributeError, TypeError) as e:
             logger.warning(f"Failed to parse recorded_at '{recorded_at}': {e}")
 
-    # Fallback if no recorded_at or parsing failed
     return f"unknown/{filename}"
 
 
@@ -99,30 +222,26 @@ def resolve_pdf_path(base_path: str, constructed_path: str) -> str:
 
     Args:
         base_path: Base directory like /mnt/models/wake-county-pdfs
-        constructed_path: Path constructed from database like 2020/02/12/DOCC123_019511-00182-1.pdf
+        constructed_path: Relative path like 2020/02/12/DOCC123_019511-00182-1.pdf
 
     Returns:
-        The actual file path if found, otherwise the original constructed path
+        The actual relative path if found, otherwise the original constructed path.
     """
     full_path = f"{base_path}/{constructed_path}"
 
-    # First check if the constructed path exists as-is
     if os.path.exists(full_path):
         return constructed_path
 
-    # Check for double .pdf.pdf extension (common issue)
-    if constructed_path.endswith('.pdf'):
+    if constructed_path.endswith(".pdf"):
         double_pdf_path = f"{constructed_path}.pdf"
         if os.path.exists(f"{base_path}/{double_pdf_path}"):
             logger.debug(f"Found file with double .pdf extension: {double_pdf_path}")
             return double_pdf_path
 
-    # Parse the components and try alternative formats
     dir_path = os.path.dirname(constructed_path)
     filename = os.path.basename(constructed_path)
 
-    # Try to extract pattern: {doc_id}_{book}-{page}-{suffix}.pdf
-    match = re.match(r'(DOC[^_]+)_(\d+)-(\d+)-(\d+)\.pdf', filename)
+    match = re.match(r"(DOC[^_]+)_(\d+)-(\d+)-(\d+)\.pdf", filename)
     if match:
         doc_id = match.group(1)
         book = match.group(2)
@@ -144,29 +263,57 @@ def resolve_pdf_path(base_path: str, constructed_path: str) -> str:
     return constructed_path
 
 
-def build_full_path(document: Dict, base_path: str) -> Optional[str]:
+def _candidate_base_dirs(root_path: str, storage_key: Optional[str]) -> list[str]:
+    """Expand a shared root into candidate storage directories."""
+    if not root_path:
+        return []
+
+    root = os.path.normpath(root_path)
+    base_name = os.path.basename(root)
+
+    if base_name not in ("models", "storage"):
+        return [root]
+
+    aliases = storage_key_aliases(storage_key)
+    if not aliases:
+        return [root]
+
+    return [os.path.join(root, alias) for alias in aliases]
+
+
+def build_full_path(
+    document: Dict,
+    base_path: str,
+    fallback_base_path: Optional[str] = None,
+) -> Optional[str]:
     """
     Build and validate the full file path for a document.
 
-    Args:
-        document: Document record from database
-        base_path: Base directory for PDFs
-
-    Returns:
-        Full file path if file exists, None otherwise
+    Checks base_path first, then fallback_base_path if provided.
+    Supports the new storage contract and legacy Wake/Durham fallbacks.
     """
-    # Construct relative path
-    rel_path = construct_file_path(document)
+    pdf_url = document.get("pdf_url")
 
-    # Try to resolve (checks alternative naming)
-    resolved_path = resolve_pdf_path(base_path, rel_path)
+    if _is_absolute_local_path(pdf_url) and os.path.exists(pdf_url):
+        return pdf_url
 
-    # Build full path
-    full_path = f"{base_path}/{resolved_path}"
+    rel_path_candidates = _dedupe([
+        _normalize_rel_path(document.get("pdf_rel_path")),
+        extract_local_storage_info(pdf_url)[1],
+        construct_file_path(document),
+    ])
+    storage_key = infer_storage_key(document)
 
-    # Return if exists
-    if os.path.exists(full_path):
-        return full_path
+    for root in (base_path, fallback_base_path):
+        if not root:
+            continue
+
+        for candidate_base in _candidate_base_dirs(root, storage_key):
+            for rel_path in rel_path_candidates:
+                resolved_path = resolve_pdf_path(candidate_base, rel_path)
+                full_path = os.path.join(candidate_base, resolved_path)
+                if os.path.exists(full_path):
+                    return full_path
 
     return None
 
@@ -176,12 +323,12 @@ def to_container_path(host_path: str, host_prefix: str, container_prefix: str) -
     Transform host path to container path.
 
     Args:
-        host_path: Full path on host (e.g., /mnt/models/wake-county-pdfs/2024/01/02/doc.pdf)
-        host_prefix: Host base path (e.g., /mnt/models/wake-county-pdfs)
-        container_prefix: Container base path (e.g., /data)
+        host_path: Full host path
+        host_prefix: Host base path prefix
+        container_prefix: Container base path prefix
 
     Returns:
-        Container path (e.g., /data/2024/01/02/doc.pdf)
+        Container path with the prefix rewritten when applicable.
     """
     if host_path.startswith(host_prefix):
         relative = host_path[len(host_prefix):]

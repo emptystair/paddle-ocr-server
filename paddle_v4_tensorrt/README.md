@@ -121,7 +121,7 @@ Submit PDFs for OCR processing.
 
 ```json
 {
-  "pdf_paths": ["/data/2024/01/15/DOC123_file.pdf"],
+  "pdf_paths": ["/mnt/storage/nc/durham/2026/04/13/DOC264S131_202600261-1.pdf"],
   "priority": 0,
   "dpi": 100
 }
@@ -140,7 +140,7 @@ Fetch completed results. Returns structured output keyed by PDF path and page nu
 ```json
 {
   "results": {
-    "/data/.../file.pdf": {
+    "/mnt/storage/.../file.pdf": {
       "1": {
         "text_lines": [
           {"text": "...", "confidence": 0.95, "bbox": [[x1,y1], [x2,y2], [x3,y3], [x4,y4]]}

@@ -7,7 +7,8 @@ services:
     ports:
       - "8004:8000"
     volumes:
-      - /mnt/models/wake-county-pdfs:/data:ro
+      - /mnt/models:/mnt/models:ro
+      - /mnt/storage:/mnt/storage:ro
       - trt_cache_v4:/app/trt_cache
     environment:
       - CUDA_VISIBLE_DEVICES=0

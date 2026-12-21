@@ -391,6 +391,8 @@ class OCREngine:
 
         self.det_input_name = self.det_session.get_inputs()[0].name
         self.rec_input_name = self.rec_session.get_inputs()[0].name
+        self._det_lock = threading.Lock()
+        self._rec_lock = threading.Lock()
 
         rec_outputs = self.rec_session.get_outputs()
         self.rec_has_gpu_argmax = len(rec_outputs) == 2
@@ -429,7 +431,8 @@ class OCREngine:
 
         # 1. Detection (native aspect ratio within explicit TRT dynamic profile)
         det_input, _, _ = det_preprocess(img, self.config)
-        det_output = self.det_session.run(None, {self.det_input_name: det_input})[0]
+        with self._det_lock:
+            det_output = self.det_session.run(None, {self.det_input_name: det_input})[0]
         boxes = det_postprocess(det_output, src_h, src_w, self.config)
 
         if not boxes:
@@ -480,7 +483,8 @@ class OCREngine:
                 batch_crops = [crop_imgs[idx] for idx in batch_indices]
                 batch_tensor = rec_preprocess_batch(batch_crops, quant_w)
 
-                outputs = self.rec_session.run(None, {self.rec_input_name: batch_tensor})
+                with self._rec_lock:
+                    outputs = self.rec_session.run(None, {self.rec_input_name: batch_tensor})
                 if self.rec_has_gpu_argmax:
                     decoded = ctc_decode_indices(
                         outputs[self._idx_out_pos],
@@ -550,16 +554,24 @@ class PDFRenderer:
                 if page_num >= len(pdf):
                     return None
                 page = pdf[page_num]
-                scale = render_dpi / 72
-                width = int(page.get_width() * scale)
-                height = int(page.get_height() * scale)
-                max_pixels = CONFIG["MAX_PAGE_WIDTH"] * CONFIG["MAX_PAGE_HEIGHT"] * 3
-                required = height * width * 3
-                if required > max_pixels:
-                    fit = min(CONFIG["MAX_PAGE_WIDTH"] / width, CONFIG["MAX_PAGE_HEIGHT"] / height, 1.0)
-                    scale *= fit
-                bitmap = page.render(scale=scale, rotation=0)
-                img = bitmap.to_numpy()[:, :, :3].copy()
+                bitmap = None
+                try:
+                    scale = render_dpi / 72
+                    width = int(page.get_width() * scale)
+                    height = int(page.get_height() * scale)
+                    max_pixels = CONFIG["MAX_PAGE_WIDTH"] * CONFIG["MAX_PAGE_HEIGHT"] * 3
+                    required = height * width * 3
+                    if required > max_pixels:
+                        fit = min(CONFIG["MAX_PAGE_WIDTH"] / width, CONFIG["MAX_PAGE_HEIGHT"] / height, 1.0)
+                        scale *= fit
+                    bitmap = page.render(scale=scale, rotation=0)
+                    img = bitmap.to_numpy()[:, :, :3].copy()
+                finally:
+                    if bitmap is not None:
+                        bitmap.close()
+                    page.close()
+                    bitmap = None
+                    page = None
             return img
         except Exception as e:
             logger.error(f"Render failed page {page_num} of {pdf_path}: {e}")
